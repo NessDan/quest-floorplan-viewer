@@ -1,0 +1,23 @@
+{
+  "name": "quest-floorplan-viewer",
+  "version": "2.0.0",
+  "private": false,
+  "type": "module",
+  "description": "True-scale WebXR Mixed Reality (AR), VR & Desktop 5'8\" Architectural Floorplan Studio for Meta Quest 3 and desktop browsers.",
+  "scripts": {
+    "dev": "vite --host",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host",
+    "sync:plans": "node scripts/sync-plans.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "three": "^0.172.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.172.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.4.0"
+  }
+}

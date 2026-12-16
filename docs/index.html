@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0A0A09" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230A0A09'/%3E%3Crect x='5' y='5' width='22' height='22' fill='none' stroke='%23E5A93C' stroke-width='2.5'/%3E%3Cpath d='M5 16h11v11M16 5v6' fill='none' stroke='%23E5A93C' stroke-width='2.5'/%3E%3C/svg%3E"
+    />
+    <meta
+      name="description"
+      content="Walk full-scale 3D architectural floorplans in desktop first-person, VR, and Meta Quest 3 Mixed Reality passthrough with 2-point landmark calibration."
+    />
+    <title>Spatial Floorplan XR — 3D &amp; Quest 3 Mixed Reality Studio</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script type="module" crossorigin src="./assets/index-f5RmI0wb.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-Km9WuQ6N.css">
+  </head>
+  <body>
+    <main id="stage" class="stage" aria-label="3D Architectural Viewport">
+      <canvas id="viewport-canvas" class="viewport-canvas"></canvas>
+
+      <section id="webgl-fallback" class="webgl-fallback" hidden role="alert">
+        <div class="fallback-card">
+          <p class="eyebrow">Graphics Context Unavailable</p>
+          <h1>Spatial Floorplan XR</h1>
+          <p id="webgl-fallback-message" class="fallback-copy">
+            WebGL2 is required to render the interactive 3D and WebXR architectural stage. Enable hardware
+            acceleration or open this page in Chrome, Edge, Safari, or the Meta Quest Browser.
+          </p>
+        </div>
+      </section>
+    </main>
+
+    <!-- HUD Overlay Root populated & managed by AppShell, MinimapRadar, and CustomUploadModal -->
+    <div id="hud-root" class="hud-root" aria-live="polite"></div>
+
+    <!-- Custom Upload Modal Portal -->
+    <div id="modal-root" class="modal-root"></div>
+
+  </body>
+</html>
