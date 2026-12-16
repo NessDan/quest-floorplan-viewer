@@ -38,6 +38,9 @@ const {
   CRITIQUES_BY_ID,
   LANDMARKS,
   LANDMARKS_BY_ID,
+  CALIBRATION_PAIR_PRESETS,
+  formatInchesAsFeetInches,
+  getLandmarkPairDistance,
   FEATURED_PLAN_IDS,
   classifyPlanGroup,
   parseUploadedFloorPlanJson,
@@ -112,7 +115,7 @@ describe('Foundation Data Integrity & Public Privacy', () => {
     }
   });
 
-  it('defines all 8 physical landmarks inside shell bounds', () => {
+  it('defines all 8 plain-English physical landmarks inside shell bounds and 4 calibration pair presets', () => {
     const expectedLandmarks = [
       'stairs_nw',
       'stairs_ne',
@@ -123,12 +126,62 @@ describe('Foundation Data Integrity & Public Privacy', () => {
       'pole_furnace',
       'pole_fireplace',
     ];
+    const compassRx = /\b(?:NW|NE|SW|SE|North|South|East|West)\b/i;
     assert.equal(LANDMARKS.length, 8);
     for (const id of expectedLandmarks) {
       const lm = LANDMARKS_BY_ID[id];
       assert.ok(lm, `Missing landmark ${id}`);
       assert.ok(lm.xIn > 0 && lm.xIn < SHELL_DATA.bounds.width);
       assert.ok(lm.yIn > 0 && lm.yIn < SHELL_DATA.bounds.height);
+      assert.ok(lm.whereInRoom && lm.whereInRoom.trim().length > 0, `Empty whereInRoom on ${id}`);
+      assert.ok(lm.exactSpot && lm.exactSpot.trim().length > 0, `Empty exactSpot on ${id}`);
+      assert.ok(lm.description && lm.description.trim().length > 0, `Empty description on ${id}`);
+      assert.doesNotMatch(lm.label, compassRx, `Compass jargon in label for ${id}: ${lm.label}`);
+      assert.doesNotMatch(
+        lm.shortLabel,
+        compassRx,
+        `Compass jargon in shortLabel for ${id}: ${lm.shortLabel}`,
+      );
+      assert.doesNotMatch(
+        lm.whereInRoom,
+        compassRx,
+        `Compass jargon in whereInRoom for ${id}: ${lm.whereInRoom}`,
+      );
+      assert.doesNotMatch(
+        lm.exactSpot,
+        compassRx,
+        `Compass jargon in exactSpot for ${id}: ${lm.exactSpot}`,
+      );
+      assert.doesNotMatch(
+        lm.description,
+        compassRx,
+        `Compass jargon in description for ${id}: ${lm.description}`,
+      );
+    }
+
+    assert.equal(formatInchesAsFeetInches(167.83), `14'-0"`);
+    assert.equal(formatInchesAsFeetInches(195.53), `16'-4"`);
+    assert.equal(formatInchesAsFeetInches(165), `13'-9"`);
+    assert.equal(formatInchesAsFeetInches(277), `23'-1"`);
+    assert.equal(formatInchesAsFeetInches(11.6), `1'-0"`);
+
+    assert.equal(CALIBRATION_PAIR_PRESETS.length, 4);
+    const expectedPresetDistances = {
+      'fireplace-walkout': `16'-4"`,
+      'fireplace-pole': `14'-0"`,
+      'two-poles': `13'-9"`,
+      'stairs-fireplace': `23'-1"`,
+    };
+    for (const preset of CALIBRATION_PAIR_PRESETS) {
+      assert.ok(LANDMARKS_BY_ID[preset.landmarkA], `Invalid landmarkA in ${preset.id}`);
+      assert.ok(LANDMARKS_BY_ID[preset.landmarkB], `Invalid landmarkB in ${preset.id}`);
+      assert.notEqual(preset.landmarkA, preset.landmarkB, `Duplicate landmarks in ${preset.id}`);
+      assert.doesNotMatch(preset.label, compassRx);
+      assert.doesNotMatch(preset.shortLabel, compassRx);
+      assert.doesNotMatch(preset.summary, compassRx);
+      const dist = getLandmarkPairDistance(preset.landmarkA, preset.landmarkB);
+      assert.equal(dist.feetInches, expectedPresetDistances[preset.id]);
+      assert.ok(Math.abs(dist.meters - dist.inches * INCH_TO_M) < 1e-9);
     }
   });
 

@@ -8,11 +8,26 @@ import type {
   WallSegment,
 } from '../types';
 import { CRITIQUES_BY_ID } from './critiquesData';
-import { LANDMARKS, LANDMARKS_BY_ID } from './landmarks';
+import {
+  CALIBRATION_PAIR_PRESETS,
+  formatInchesAsFeetInches,
+  getLandmarkPairDistance,
+  LANDMARKS,
+  LANDMARKS_BY_ID,
+} from './landmarks';
 import { BUILT_IN_PLANS } from './plansData';
 import { SHELL_DATA } from './shellData';
 
-export { SHELL_DATA, BUILT_IN_PLANS, CRITIQUES_BY_ID, LANDMARKS, LANDMARKS_BY_ID };
+export {
+  SHELL_DATA,
+  BUILT_IN_PLANS,
+  CRITIQUES_BY_ID,
+  LANDMARKS,
+  LANDMARKS_BY_ID,
+  CALIBRATION_PAIR_PRESETS,
+  formatInchesAsFeetInches,
+  getLandmarkPairDistance,
+};
 
 export const FEATURED_PLAN_IDS: readonly string[] = [
   'c2-clean-west-sanctuary',

@@ -25,8 +25,8 @@ export type WorldPoint3D =
 
 export const DEFAULT_CALIBRATION_STATE: Readonly<SavedCalibrationState> = {
   mode: 'two-point',
-  landmarkA: 'stairs_nw',
-  landmarkB: 'fireplace_center',
+  landmarkA: 'fireplace_center',
+  landmarkB: 'walkout_door',
   pose: null,
   locked: false,
   hideExteriorWallsInAr: true,
@@ -67,7 +67,7 @@ export function landmarkToMeters(input: LandmarkPointInput): LandmarkPointMeters
 
 /** Looks up a built-in physical landmark by ID in canonical meters. */
 export function getLandmarkMeters(id: LandmarkId): LandmarkPointMeters {
-  const lm = LANDMARKS_BY_ID[id] ?? LANDMARKS_BY_ID.stairs_nw;
+  const lm = LANDMARKS_BY_ID[id] ?? LANDMARKS_BY_ID.fireplace_center;
   return landmarkToMeters(lm);
 }
 
@@ -359,7 +359,7 @@ export function loadSavedCalibration(
     const landmarkA = sanitizeLandmarkId(parsed.landmarkA, base.landmarkA);
     let landmarkB = sanitizeLandmarkId(parsed.landmarkB, base.landmarkB);
     if (landmarkB === landmarkA) {
-      landmarkB = landmarkA === 'fireplace_center' ? 'stairs_nw' : 'fireplace_center';
+      landmarkB = landmarkA === 'fireplace_center' ? 'walkout_door' : 'fireplace_center';
     }
 
     const pose = sanitizePose(parsed.pose);

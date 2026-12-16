@@ -1,5 +1,9 @@
 import * as THREE from 'three';
-import { LANDMARKS_BY_ID } from '../data/index';
+import {
+  LANDMARKS_BY_ID,
+  formatInchesAsFeetInches,
+  getLandmarkPairDistance,
+} from '../data/index';
 import { WALKER_EYE_M } from '../scene/materials';
 import {
   getRoomSpawnPresetsMeters,
@@ -30,6 +34,11 @@ import {
   solveOnePointCalibration,
   solveTwoPointCalibration,
 } from './xrCalibration';
+import {
+  type CalibrationCoachAction,
+  type CalibrationPhase,
+  XrCalibrationCoach,
+} from './xrCalibrationCoach';
 import { type SpatialMenuAction, XrSpatialMenu } from './xrSpatialMenu';
 
 export interface XrSessionCallbacks {
@@ -88,6 +97,10 @@ const VR_TELEPORT_GRAVITY = -9.8;
 const VR_TELEPORT_MAX_DIST_M = 12.5;
 const VR_ARC_SEGMENTS = 28;
 const AR_FLOOR_LIFT_M = 0.004;
+const INCH_TO_M = 0.0254;
+const DISTANCE_MATCH_TOLERANCE_M = 0.45;
+const GHOST_OPACITY_TWO_POINT_B = 0.28;
+const GHOST_OPACITY_ONE_POINT = 0.35;
 
 function applyDeadzone(v: number): number {
   const abs = Math.abs(v);
@@ -125,10 +138,90 @@ function drawPillRoundRect(
 }
 
 /**
+ * Lightweight always-on-top 3D floating billboard pill label attached to floor markers/reticles.
+ * Redraws its CanvasTexture strictly on text/accent changes so Quest 3 stays at 90/120 FPS.
+ */
+class FloatingMarkerLabel {
+  public readonly mesh: THREE.Mesh;
+  private readonly canvas: HTMLCanvasElement;
+  private readonly ctx: CanvasRenderingContext2D;
+  private readonly texture: THREE.CanvasTexture;
+  private lastKey = '';
+  private readonly tmpWorld = new THREE.Vector3();
+
+  constructor(widthM: number, heightM: number, renderOrder: number) {
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = 560;
+    this.canvas.height = 84;
+    const ctx = this.canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Failed to create 2D canvas context for FloatingMarkerLabel.');
+    }
+    this.ctx = ctx;
+
+    this.texture = new THREE.CanvasTexture(this.canvas);
+    this.texture.colorSpace = THREE.SRGBColorSpace;
+    this.texture.minFilter = THREE.LinearFilter;
+    this.texture.magFilter = THREE.LinearFilter;
+
+    const geo = new THREE.PlaneGeometry(widthM, heightM);
+    const mat = new THREE.MeshBasicMaterial({
+      map: this.texture,
+      transparent: true,
+      toneMapped: false,
+      side: THREE.DoubleSide,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.mesh = new THREE.Mesh(geo, mat);
+    this.mesh.renderOrder = renderOrder;
+    this.mesh.frustumCulled = false;
+  }
+
+  public setContent(text: string, borderHex: string, textHex = '#F5F4F0'): void {
+    const key = `${text}|${borderHex}|${textHex}`;
+    if (key === this.lastKey) return;
+    this.lastKey = key;
+
+    const ctx = this.ctx;
+    const W = this.canvas.width;
+    const H = this.canvas.height;
+    ctx.clearRect(0, 0, W, H);
+
+    drawPillRoundRect(ctx, 4, 4, W - 8, H - 8, 18);
+    ctx.fillStyle = 'rgba(10, 10, 9, 0.90)';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = borderHex;
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 24px ui-monospace, "JetBrains Mono", Menlo, monospace';
+    ctx.fillStyle = textHex;
+    const display = text.length > 38 ? `${text.slice(0, 36).trimEnd()}…` : text;
+    ctx.fillText(display, W * 0.5, H * 0.52);
+
+    this.texture.needsUpdate = true;
+  }
+
+  public billboardYawToward(headWorldPos: THREE.Vector3): void {
+    this.mesh.getWorldPosition(this.tmpWorld);
+    this.mesh.lookAt(headWorldPos.x, this.tmpWorld.y, headWorldPos.z);
+  }
+
+  public dispose(): void {
+    this.texture.dispose();
+    this.mesh.geometry.dispose();
+    (this.mesh.material as THREE.Material).dispose();
+  }
+}
+
+/**
  * Complete WebXR Session Manager supporting BOTH Meta Quest 3 Mixed Reality (`immersive-ar`)
- * and Full 3D Immersion (`immersive-vr`), 2-Point Physical Landmark Calibration,
- * Interactive 3D Floating Spatial Menu, Collision-Aware VR Walking, 30° Snap-Turn,
- * and Parabolic Floor Teleportation.
+ * and Full 3D Immersion (`immersive-vr`), Guided Visual 2-Point Landmark Calibration Coach,
+ * Automatic Passthrough Ghost Opacity, Always-On-Top Floating Spatial Menu, Collision-Aware
+ * VR Walking, 30° Snap-Turn, and Parabolic Floor Teleportation.
  */
 export class XrSessionController {
   private readonly renderer: THREE.WebGLRenderer;
@@ -166,12 +259,16 @@ export class XrSessionController {
 
   // Visual overlays
   private readonly spatialMenu: XrSpatialMenu;
+  private readonly calibrationCoach: XrCalibrationCoach;
   private readonly rightLaser: THREE.Line;
   private readonly leftLaser: THREE.Line;
   private readonly menuHitDot: THREE.Mesh;
   private readonly arReticle: THREE.Group;
   private readonly arReticleOuterMat: THREE.MeshBasicMaterial;
+  private readonly arReticleCrossMat: THREE.LineBasicMaterial;
+  private readonly reticleLabel: FloatingMarkerLabel;
   private readonly pointAMarker: THREE.Group;
+  private readonly pointALabel: FloatingMarkerLabel;
   private readonly calibrationBaseline: THREE.Line;
   private readonly vrArcLine: THREE.Line;
   private readonly vrArcMat: THREE.LineBasicMaterial;
@@ -181,7 +278,11 @@ export class XrSessionController {
   private readonly statusHudCtx: CanvasRenderingContext2D;
   private readonly statusHudTex: THREE.CanvasTexture;
 
-  // Calibration interaction state (AR)
+  // Calibration interaction & ghost opacity state (AR)
+  private calibrationPhase: CalibrationPhase = 'idle';
+  private preCalibrationBackupPose: CalibrationPose | null = null;
+  private preCalibrationBackupLocked = false;
+  private pendingCoachSummon = false;
   private detectedFloorY = 0;
   private pendingWorldHitA: THREE.Vector3 | null = null;
   private reticleHitPos: THREE.Vector3 | null = null;
@@ -285,81 +386,149 @@ export class XrSessionController {
       this.gripVisuals.push(nub);
     }
 
-    // Build Interactive 3D Floating Spatial Menu
+    // Build Interactive 3D Floating Spatial Menu (always-on-top renderOrder 900..902)
     this.spatialMenu = new XrSpatialMenu(this.buildMenuState());
     this.xrRoot.add(this.spatialMenu.root);
 
-    // Laser pointer beams
+    // Build Guided Visual Calibration Coach (always-on-top renderOrder 890..892)
+    this.calibrationCoach = new XrCalibrationCoach(this.buildCoachState());
+    this.xrRoot.add(this.calibrationCoach.root);
+
+    // Laser pointer beams (renderOrder & depthTest toggled dynamically for UI/AR calibration vs VR)
     this.rightLaser = this.createLaserLine(0x4cc9f0);
     this.leftLaser = this.createLaserLine(0x4cc9f0);
     this.xrRoot.add(this.rightLaser, this.leftLaser);
 
-    // Spatial menu hit dot cursor
+    // Spatial menu / coach hit dot cursor (always-on-top renderOrder 915)
     this.menuHitDot = new THREE.Mesh(
-      new THREE.SphereGeometry(0.008, 16, 16),
-      new THREE.MeshBasicMaterial({ color: 0xe5a93c, toneMapped: false, depthTest: false }),
+      new THREE.SphereGeometry(0.0085, 16, 16),
+      new THREE.MeshBasicMaterial({
+        color: 0xe5a93c,
+        transparent: true,
+        opacity: 1.0,
+        toneMapped: false,
+        depthTest: false,
+        depthWrite: false,
+      }),
     );
-    this.menuHitDot.renderOrder = 30;
+    this.menuHitDot.renderOrder = 915;
+    this.menuHitDot.frustumCulled = false;
     this.menuHitDot.visible = false;
     this.xrRoot.add(this.menuHitDot);
 
-    // AR floor reticle (architectural double ring + crosshair)
+    // AR floor reticle (always-on-top renderOrder 878..880 + floating billboard label 884)
     this.arReticle = new THREE.Group();
     this.arReticleOuterMat = new THREE.MeshBasicMaterial({
       color: 0xe5a93c,
       side: THREE.DoubleSide,
       toneMapped: false,
       transparent: true,
-      opacity: 0.94,
+      opacity: 0.96,
+      depthTest: false,
+      depthWrite: false,
     });
     const outerRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.085, 0.112, 48).rotateX(-Math.PI / 2),
+      new THREE.RingGeometry(0.085, 0.115, 48).rotateX(-Math.PI / 2),
       this.arReticleOuterMat,
     );
+    outerRing.renderOrder = 878;
+    outerRing.frustumCulled = false;
+
     const innerRing = new THREE.Mesh(
       new THREE.RingGeometry(0.018, 0.028, 32).rotateX(-Math.PI / 2),
-      new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, toneMapped: false }),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        side: THREE.DoubleSide,
+        toneMapped: false,
+        transparent: true,
+        opacity: 0.96,
+        depthTest: false,
+        depthWrite: false,
+      }),
     );
+    innerRing.renderOrder = 879;
+    innerRing.frustumCulled = false;
+
     const crossGeo = new THREE.BufferGeometry().setFromPoints([
       new THREE.Vector3(-0.14, 0.002, 0),
       new THREE.Vector3(0.14, 0.002, 0),
       new THREE.Vector3(0, 0.002, -0.14),
       new THREE.Vector3(0, 0.002, 0.14),
     ]);
-    const crossLines = new THREE.LineSegments(
-      crossGeo,
-      new THREE.LineBasicMaterial({ color: 0xe5a93c, transparent: true, opacity: 0.8 }),
-    );
-    this.arReticle.add(outerRing, innerRing, crossLines);
+    this.arReticleCrossMat = new THREE.LineBasicMaterial({
+      color: 0xe5a93c,
+      transparent: true,
+      opacity: 0.88,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const crossLines = new THREE.LineSegments(crossGeo, this.arReticleCrossMat);
+    crossLines.renderOrder = 880;
+    crossLines.frustumCulled = false;
+
+    this.reticleLabel = new FloatingMarkerLabel(0.44, 0.068, 884);
+    this.reticleLabel.mesh.position.set(0, 0.2, 0);
+
+    this.arReticle.add(outerRing, innerRing, crossLines, this.reticleLabel.mesh);
     this.arReticle.visible = false;
     this.xrRoot.add(this.arReticle);
 
-    // AR Point A placed beacon marker (emerald pin + ring)
+    // AR Point A placed beacon marker (always-on-top renderOrder 881..882 + floating label 883)
     this.pointAMarker = new THREE.Group();
     const pinRing = new THREE.Mesh(
       new THREE.RingGeometry(0.06, 0.095, 36).rotateX(-Math.PI / 2),
-      new THREE.MeshBasicMaterial({ color: 0x3dd68c, side: THREE.DoubleSide, toneMapped: false }),
+      new THREE.MeshBasicMaterial({
+        color: 0x3dd68c,
+        side: THREE.DoubleSide,
+        toneMapped: false,
+        transparent: true,
+        opacity: 0.96,
+        depthTest: false,
+        depthWrite: false,
+      }),
     );
+    pinRing.renderOrder = 881;
+    pinRing.frustumCulled = false;
+
     const pinStem = new THREE.Mesh(
       new THREE.CylinderGeometry(0.006, 0.006, 0.42, 12),
       new THREE.MeshBasicMaterial({
         color: 0x3dd68c,
         transparent: true,
-        opacity: 0.85,
+        opacity: 0.88,
         toneMapped: false,
+        depthTest: false,
+        depthWrite: false,
       }),
     );
     pinStem.position.y = 0.21;
+    pinStem.renderOrder = 881;
+    pinStem.frustumCulled = false;
+
     const pinOrb = new THREE.Mesh(
       new THREE.SphereGeometry(0.026, 16, 16),
-      new THREE.MeshBasicMaterial({ color: 0x3dd68c, toneMapped: false }),
+      new THREE.MeshBasicMaterial({
+        color: 0x3dd68c,
+        transparent: true,
+        opacity: 0.98,
+        toneMapped: false,
+        depthTest: false,
+        depthWrite: false,
+      }),
     );
     pinOrb.position.y = 0.43;
-    this.pointAMarker.add(pinRing, pinStem, pinOrb);
+    pinOrb.renderOrder = 882;
+    pinOrb.frustumCulled = false;
+
+    this.pointALabel = new FloatingMarkerLabel(0.38, 0.06, 883);
+    this.pointALabel.mesh.position.set(0, 0.48, 0);
+    this.pointALabel.setContent('① ANCHOR 1 PINNED', '#3DD68C', '#E7FFF3');
+
+    this.pointAMarker.add(pinRing, pinStem, pinOrb, this.pointALabel.mesh);
     this.pointAMarker.visible = false;
     this.xrRoot.add(this.pointAMarker);
 
-    // Live baseline vector connecting Point A -> Point B reticle during 2-point calibration
+    // Live baseline vector connecting Point A -> Point B reticle during 2-point calibration (renderOrder 875)
     const baseGeo = new THREE.BufferGeometry().setFromPoints([
       new THREE.Vector3(0, 0.015, 0),
       new THREE.Vector3(0, 0.015, 0),
@@ -369,9 +538,12 @@ export class XrSessionController {
       new THREE.LineBasicMaterial({
         color: 0x4cc9f0,
         transparent: true,
-        opacity: 0.85,
+        opacity: 0.9,
+        depthTest: false,
+        depthWrite: false,
       }),
     );
+    this.calibrationBaseline.renderOrder = 875;
     this.calibrationBaseline.visible = false;
     this.calibrationBaseline.frustumCulled = false;
     this.xrRoot.add(this.calibrationBaseline);
@@ -415,7 +587,7 @@ export class XrSessionController {
     this.vrLandingRing.visible = false;
     this.xrRoot.add(this.vrLandingRing);
 
-    // Subtle non-intrusive compact status pill HUD (shown only when spatial menu is hidden)
+    // Subtle non-intrusive compact status pill HUD (always-on-top renderOrder 895)
     this.statusHudCanvas = document.createElement('canvas');
     this.statusHudCanvas.width = 640;
     this.statusHudCanvas.height = 112;
@@ -438,7 +610,8 @@ export class XrSessionController {
         depthWrite: false,
       }),
     );
-    this.statusHudMesh.renderOrder = 25;
+    this.statusHudMesh.renderOrder = 895;
+    this.statusHudMesh.frustumCulled = false;
     this.statusHudMesh.visible = false;
     this.xrRoot.add(this.statusHudMesh);
 
@@ -457,12 +630,27 @@ export class XrSessionController {
     const mat = new THREE.LineBasicMaterial({
       color: colorHex,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.88,
+      depthTest: true,
+      depthWrite: false,
     });
     const line = new THREE.Line(geo, mat);
+    line.renderOrder = 10;
     line.visible = false;
     line.frustumCulled = false;
     return line;
+  }
+
+  private setLaserAlwaysOnTop(laser: THREE.Line, onTop: boolean): void {
+    const mat = laser.material as THREE.LineBasicMaterial;
+    const desiredDepthTest = !onTop;
+    const desiredOrder = onTop ? 910 : 10;
+    if (mat.depthTest !== desiredDepthTest) {
+      mat.depthTest = desiredDepthTest;
+      mat.depthWrite = false;
+      mat.needsUpdate = true;
+    }
+    laser.renderOrder = desiredOrder;
   }
 
   private bindControllerEvents(): void {
@@ -589,6 +777,23 @@ export class XrSessionController {
   }
 
   /**
+   * Computes and forwards effective AR opacity without EVER mutating `calibrationState.opacity`:
+   * - `two-point-b`: capped at 28% passthrough ghost preview so real floor landmarks stay visible.
+   * - `one-point`: capped at 35% passthrough ghost preview while placing/rotating.
+   * - `idle`: restores full saved `calibrationState.opacity` (e.g. 100%).
+   */
+  private syncEffectiveArOpacity(): void {
+    if (this.activeMode !== 'ar') return;
+    let effective = this.calibrationState.opacity;
+    if (this.calibrationPhase === 'two-point-b') {
+      effective = Math.min(this.calibrationState.opacity, GHOST_OPACITY_TWO_POINT_B);
+    } else if (this.calibrationPhase === 'one-point') {
+      effective = Math.min(this.calibrationState.opacity, GHOST_OPACITY_ONE_POINT);
+    }
+    this.callbacks.onOpacityChange?.(effective);
+  }
+
+  /**
    * Updates plan context.
    * CRITICAL INVARIANT: Switching between ANY of the 15 built-in plans NEVER modifies or resets
    * CalibrationPose! The anchor stays rock-solid on the real floor while plans hot-swap around you.
@@ -607,14 +812,20 @@ export class XrSessionController {
 
     // In AR mode: re-apply exact active pose without ever modifying or clearing the saved 2-pt pose
     if (this.activeMode === 'ar') {
-      const poseToApply = this.isCustomImageMode
-        ? this.customImagePose
-        : this.calibrationState.pose;
-      if (poseToApply) {
-        applyCalibrationPoseToGroup(this.planAnchorGroup, poseToApply);
-        this.planAnchorGroup.visible = true;
-      } else {
+      if (this.calibrationPhase === 'two-point-a') {
+        // Keep floor 100% clear during Step 1 passthrough aiming
         this.planAnchorGroup.visible = false;
+      } else {
+        const poseToApply = this.isCustomImageMode
+          ? this.customImagePose
+          : this.calibrationState.pose;
+        if (poseToApply) {
+          applyCalibrationPoseToGroup(this.planAnchorGroup, poseToApply);
+          this.planAnchorGroup.visible = true;
+        } else if (this.calibrationPhase !== 'two-point-b') {
+          this.planAnchorGroup.visible = false;
+        }
+        this.syncEffectiveArOpacity();
       }
     }
 
@@ -644,6 +855,7 @@ export class XrSessionController {
 
     this.hudDirty = true;
     this.spatialMenu.setState(this.buildMenuState());
+    this.calibrationCoach.setState(this.buildCoachState());
   }
 
   public getCalibrationState(): SavedCalibrationState {
@@ -659,7 +871,7 @@ export class XrSessionController {
       ...patch,
     };
     if (next.landmarkA === next.landmarkB) {
-      next.landmarkB = next.landmarkA === 'fireplace_center' ? 'stairs_nw' : 'fireplace_center';
+      next.landmarkB = next.landmarkA === 'fireplace_center' ? 'walkout_door' : 'fireplace_center';
     }
     next.opacity = Math.max(0.1, Math.min(1.0, next.opacity));
     if (!next.pose) {
@@ -674,7 +886,7 @@ export class XrSessionController {
     saveCalibration(this.calibrationState);
 
     if (this.activeMode === 'ar') {
-      if (this.calibrationState.pose) {
+      if (this.calibrationState.pose && this.calibrationPhase !== 'two-point-a') {
         applyCalibrationPoseToGroup(this.planAnchorGroup, this.calibrationState.pose);
         this.planAnchorGroup.visible = true;
       }
@@ -683,7 +895,7 @@ export class XrSessionController {
         this.callbacks.onHideExteriorWallsChange?.(next.hideExteriorWallsInAr);
       }
       if (Math.abs(prevOpacity - next.opacity) > 1e-4) {
-        this.callbacks.onOpacityChange?.(next.opacity);
+        this.syncEffectiveArOpacity();
       }
       if (prevDepth !== next.depthOcclusion && this.depthOcclusionSupported) {
         this.depthOcclusionActive = next.depthOcclusion;
@@ -697,6 +909,7 @@ export class XrSessionController {
 
     this.hudDirty = true;
     this.spatialMenu.setState(this.buildMenuState());
+    this.calibrationCoach.setState(this.buildCoachState());
     this.callbacks.onCalibrationChange?.(this.getCalibrationState());
     return this.getCalibrationState();
   }
@@ -705,17 +918,21 @@ export class XrSessionController {
     this.pendingWorldHitA = null;
     this.pointAMarker.visible = false;
     this.calibrationBaseline.visible = false;
+    this.preCalibrationBackupPose = null;
 
     if (this.isCustomImageMode) {
       this.customImagePose = null;
       this.customImageLocked = false;
       this.customPreviewScale = 1.0;
       if (this.activeMode === 'ar') {
+        this.calibrationPhase = 'one-point';
         this.planAnchorGroup.visible = false;
+        this.syncEffectiveArOpacity();
         this.setFlash('Custom image anchor cleared — aim at floor & pull Trigger');
       }
       this.hudDirty = true;
       this.spatialMenu.setState(this.buildMenuState());
+      this.calibrationCoach.setState(this.buildCoachState());
       return;
     }
 
@@ -727,11 +944,18 @@ export class XrSessionController {
     saveCalibration(this.calibrationState);
 
     if (this.activeMode === 'ar') {
+      this.calibrationPhase =
+        this.calibrationState.mode === 'one-point' ? 'one-point' : 'two-point-a';
       this.planAnchorGroup.visible = false;
-      this.setFlash('Anchor cleared — aim at Landmark A & pull Trigger');
+      this.syncEffectiveArOpacity();
+      if (!this.spatialMenu.isVisible()) {
+        this.calibrationCoach.summon(this.tmpHeadPos, this.tmpHeadQuat);
+      }
+      this.setFlash('Anchor cleared — follow the Alignment Coach on your real floor');
     }
     this.hudDirty = true;
     this.spatialMenu.setState(this.buildMenuState());
+    this.calibrationCoach.setState(this.buildCoachState());
     this.callbacks.onCalibrationChange?.(this.getCalibrationState());
   }
 
@@ -850,7 +1074,6 @@ export class XrSessionController {
     // Default to hiding virtual exterior walls in AR so real windows/fireplace show cleanly
     this.hideExteriorWalls = this.calibrationState.hideExteriorWallsInAr;
     this.callbacks.onHideExteriorWallsChange?.(this.hideExteriorWalls);
-    this.callbacks.onOpacityChange?.(this.calibrationState.opacity);
     this.callbacks.onDepthOcclusionChange?.(
       this.depthOcclusionActive,
       this.depthOcclusionSupported,
@@ -859,26 +1082,39 @@ export class XrSessionController {
     const activeArPose = this.isCustomImageMode
       ? this.customImagePose
       : this.calibrationState.pose;
+    this.preCalibrationBackupPose = null;
+
     if (activeArPose) {
+      this.calibrationPhase = 'idle';
+      this.pendingCoachSummon = false;
+      this.calibrationCoach.hide();
       applyCalibrationPoseToGroup(this.planAnchorGroup, activeArPose);
       this.planAnchorGroup.visible = true;
+      this.syncEffectiveArOpacity();
       this.setFlash(
         this.isCustomImageMode
           ? 'Custom 2D plan active · Press Y for Design Menu'
           : 'Saved floor anchor restored · Press Y for Design Menu',
       );
     } else {
+      this.calibrationPhase =
+        this.isCustomImageMode || this.calibrationState.mode === 'one-point'
+          ? 'one-point'
+          : 'two-point-a';
       this.planAnchorGroup.visible = false;
+      this.syncEffectiveArOpacity();
+      this.pendingCoachSummon = true;
       const lmA = LANDMARKS_BY_ID[this.calibrationState.landmarkA];
       this.setFlash(
         this.isCustomImageMode
           ? 'Point at real floor corner & pull Right Trigger to place'
-          : `Step 1/2: Point at ${lmA?.shortLabel ?? 'Landmark A'} & pull Trigger`,
+          : `Step 1/2: Point at ${lmA?.shortLabel ?? 'Anchor 1'} & pull Trigger`,
       );
     }
 
     this.hudDirty = true;
     this.spatialMenu.setState(this.buildMenuState());
+    this.calibrationCoach.setState(this.buildCoachState());
     return true;
   }
 
@@ -917,6 +1153,8 @@ export class XrSessionController {
 
     this.depthOcclusionSupported = false;
     this.depthOcclusionActive = false;
+    this.calibrationPhase = 'idle';
+    this.pendingCoachSummon = false;
 
     await this.attachSession(session, 'vr');
 
@@ -1018,6 +1256,7 @@ export class XrSessionController {
 
     this.xrRoot.visible = true;
     this.spatialMenu.hide();
+    this.calibrationCoach.hide();
     this.statusHudMesh.visible = true;
     this.pointAMarker.visible = false;
     this.calibrationBaseline.visible = false;
@@ -1043,8 +1282,22 @@ export class XrSessionController {
       this.hitTestSource = null;
     }
 
+    // If user exited AR mid-recalibration, restore pre-calibration pose so saved calibration isn't lost
+    if (wasMode === 'ar' && this.calibrationPhase !== 'idle' && this.preCalibrationBackupPose) {
+      this.calibrationState = {
+        ...this.calibrationState,
+        pose: { ...this.preCalibrationBackupPose },
+        locked: this.preCalibrationBackupLocked,
+      };
+      saveCalibration(this.calibrationState);
+      this.callbacks.onCalibrationChange?.(this.getCalibrationState());
+    }
+
     this.session = null;
     this.activeMode = 'none';
+    this.calibrationPhase = 'idle';
+    this.preCalibrationBackupPose = null;
+    this.pendingCoachSummon = false;
     this.pendingWorldHitA = null;
     this.reticleHitPos = null;
     this.vrTeleportTarget = null;
@@ -1078,6 +1331,7 @@ export class XrSessionController {
     this.planAnchorGroup.visible = true;
 
     this.spatialMenu.hide();
+    this.calibrationCoach.hide();
     this.xrRoot.visible = false;
     this.rightLaser.visible = false;
     this.leftLaser.visible = false;
@@ -1184,6 +1438,7 @@ export class XrSessionController {
         this.flashText = '';
         this.hudDirty = true;
         this.spatialMenu.setState({ flashMessage: '' });
+        this.calibrationCoach.setState({ flashMessage: '' });
       }
     }
 
@@ -1199,28 +1454,49 @@ export class XrSessionController {
     }
 
     this.updateHeadPose();
-    this.spatialMenu.update(dt);
 
-    // 1. Check Spatial Menu ray intersection (right controller prioritized, then left)
-    const menuHit = this.updateMenuRaycastAndLasers();
+    // Summon Calibration Coach on the first real XR frame when head pose is live
+    if (this.pendingCoachSummon && this.activeMode === 'ar') {
+      this.pendingCoachSummon = false;
+      if (!this.spatialMenu.isVisible() && this.calibrationPhase !== 'idle') {
+        this.calibrationCoach.setState(this.buildCoachState());
+        this.calibrationCoach.summon(this.tmpHeadPos, this.tmpHeadQuat);
+      }
+    }
+
+    this.spatialMenu.update(dt);
+    this.calibrationCoach.update(dt, this.tmpHeadPos, this.tmpHeadQuat);
+
+    // 1. UI Raycast Priority: Spatial Menu -> Calibration Coach
+    const uiState = this.updateUiRaycastAndLasers();
+    // Spatial Menu blocks floor whenever open; Calibration Coach ONLY blocks floor when laser hits its slate!
+    const floorBlockedByUi = this.spatialMenu.isVisible() || uiState.coachHit;
 
     // 2. Mode-specific spatial interaction
     if (this.activeMode === 'ar') {
       this.updateArFloorElevation(xrFrame);
-      this.updateArReticleAndPreview(Boolean(menuHit));
+      this.updateArReticleAndPreview(floorBlockedByUi);
       this.updateArControls(dt);
       this.syncDepthSensingMesh();
     } else if (this.activeMode === 'vr') {
       this.updateVrEyeHeightFallback();
       this.updateVrLocomotion(dt);
-      this.updateVrTeleportArc(Boolean(menuHit));
+      this.updateVrTeleportArc(floorBlockedByUi);
       this.updateVrTelemetry(dt);
     }
 
-    // 3. Shared Quest controller face buttons (A, B, X, Y)
+    // 3. Billboard marker labels cleanly toward head yaw
+    if (this.pointAMarker.visible) {
+      this.pointALabel.billboardYawToward(this.tmpHeadPos);
+    }
+    if (this.arReticle.visible) {
+      this.reticleLabel.billboardYawToward(this.tmpHeadPos);
+    }
+
+    // 4. Shared Quest controller face buttons (A, B, X, Y)
     this.updateFaceButtons();
 
-    // 4. Compact status pill HUD when Spatial Menu is hidden
+    // 5. Compact status pill HUD (hidden whenever Spatial Menu or Calibration Coach is open)
     this.updateStatusHud();
   }
 
@@ -1230,7 +1506,7 @@ export class XrSessionController {
     xrCam.getWorldQuaternion(this.tmpHeadQuat);
   }
 
-  private updateMenuRaycastAndLasers(): boolean {
+  private updateUiRaycastAndLasers(): { menuHit: boolean; coachHit: boolean } {
     const rightCtrl = this.getControllerByHand('right');
     const leftCtrl = this.getControllerByHand('left');
 
@@ -1238,53 +1514,97 @@ export class XrSessionController {
     this.leftLaser.visible = false;
     this.menuHitDot.visible = false;
 
-    if (!this.spatialMenu.isVisible()) {
-      this.spatialMenu.setHoveredId(null);
-      return false;
-    }
+    const arCalibrating = this.activeMode === 'ar' && this.calibrationPhase !== 'idle';
+    const menuOpen = this.spatialMenu.isVisible();
+    const coachOpen = this.calibrationCoach.isVisible();
 
-    let anyHit = false;
-    const tryRay = (ctrl: THREE.XRTargetRaySpace | null, laser: THREE.Line): boolean => {
-      if (!ctrl) return false;
-      ctrl.getWorldPosition(this.tmpPos);
-      ctrl.getWorldQuaternion(this.tmpQuat);
-      this.tmpDir.set(0, 0, -1).applyQuaternion(this.tmpQuat).normalize();
-      this.raycaster.set(this.tmpPos, this.tmpDir);
-      this.raycaster.far = 4.5;
+    // Keep lasers always-on-top over opaque walls whenever UI is open or AR calibration is active
+    const keepOnTop = menuOpen || coachOpen || arCalibrating;
+    this.setLaserAlwaysOnTop(this.rightLaser, keepOnTop);
+    this.setLaserAlwaysOnTop(this.leftLaser, keepOnTop);
 
-      const hit = this.spatialMenu.intersectRay(this.raycaster);
-      if (hit) {
-        laser.position.copy(this.tmpPos);
-        laser.quaternion.copy(this.tmpQuat);
-        laser.scale.set(1, 1, Math.max(0.05, hit.distance / 4.5));
-        (laser.material as THREE.LineBasicMaterial).color.setHex(
-          hit.buttonId ? 0xe5a93c : 0x4cc9f0,
-        );
-        laser.visible = true;
+    // Priority 1: Spatial Menu
+    if (menuOpen) {
+      this.calibrationCoach.setHoveredId(null);
+      const tryMenuRay = (ctrl: THREE.XRTargetRaySpace | null, laser: THREE.Line): boolean => {
+        if (!ctrl) return false;
+        ctrl.getWorldPosition(this.tmpPos);
+        ctrl.getWorldQuaternion(this.tmpQuat);
+        this.tmpDir.set(0, 0, -1).applyQuaternion(this.tmpQuat).normalize();
+        this.raycaster.set(this.tmpPos, this.tmpDir);
+        this.raycaster.far = 4.5;
 
-        this.menuHitDot.position.copy(hit.point);
-        this.menuHitDot.visible = true;
-        return true;
+        const hit = this.spatialMenu.intersectRay(this.raycaster);
+        if (hit) {
+          laser.position.copy(this.tmpPos);
+          laser.quaternion.copy(this.tmpQuat);
+          laser.scale.set(1, 1, Math.max(0.05, hit.distance / 4.5));
+          (laser.material as THREE.LineBasicMaterial).color.setHex(
+            hit.buttonId ? 0xe5a93c : 0x4cc9f0,
+          );
+          laser.visible = true;
+
+          this.menuHitDot.position.copy(hit.point);
+          this.menuHitDot.visible = true;
+          return true;
+        }
+        return false;
+      };
+
+      if (tryMenuRay(rightCtrl, this.rightLaser) || tryMenuRay(leftCtrl, this.leftLaser)) {
+        return { menuHit: true, coachHit: false };
       }
-      return false;
-    };
 
-    if (tryRay(rightCtrl, this.rightLaser)) {
-      anyHit = true;
-    } else if (tryRay(leftCtrl, this.leftLaser)) {
-      anyHit = true;
-    } else if (rightCtrl) {
-      // Show subtle short aiming laser while menu is open
-      rightCtrl.getWorldPosition(this.tmpPos);
-      rightCtrl.getWorldQuaternion(this.tmpQuat);
-      this.rightLaser.position.copy(this.tmpPos);
-      this.rightLaser.quaternion.copy(this.tmpQuat);
-      this.rightLaser.scale.set(1, 1, 0.35);
-      (this.rightLaser.material as THREE.LineBasicMaterial).color.setHex(0x4cc9f0);
-      this.rightLaser.visible = true;
+      if (rightCtrl) {
+        rightCtrl.getWorldPosition(this.tmpPos);
+        rightCtrl.getWorldQuaternion(this.tmpQuat);
+        this.rightLaser.position.copy(this.tmpPos);
+        this.rightLaser.quaternion.copy(this.tmpQuat);
+        this.rightLaser.scale.set(1, 1, 0.35);
+        (this.rightLaser.material as THREE.LineBasicMaterial).color.setHex(0x4cc9f0);
+        this.rightLaser.visible = true;
+      }
+      return { menuHit: false, coachHit: false };
     }
 
-    return anyHit;
+    this.spatialMenu.setHoveredId(null);
+
+    // Priority 2: Calibration Coach (ONLY intercepts when laser actually hits the coach slate)
+    if (coachOpen) {
+      const tryCoachRay = (ctrl: THREE.XRTargetRaySpace | null, laser: THREE.Line): boolean => {
+        if (!ctrl) return false;
+        ctrl.getWorldPosition(this.tmpPos);
+        ctrl.getWorldQuaternion(this.tmpQuat);
+        this.tmpDir.set(0, 0, -1).applyQuaternion(this.tmpQuat).normalize();
+        this.raycaster.set(this.tmpPos, this.tmpDir);
+        this.raycaster.far = 4.5;
+
+        const hit = this.calibrationCoach.intersectRay(this.raycaster);
+        if (hit) {
+          this.setLaserAlwaysOnTop(laser, true);
+          laser.position.copy(this.tmpPos);
+          laser.quaternion.copy(this.tmpQuat);
+          laser.scale.set(1, 1, Math.max(0.05, hit.distance / 4.5));
+          (laser.material as THREE.LineBasicMaterial).color.setHex(
+            hit.buttonId ? 0xe5a93c : 0x4cc9f0,
+          );
+          laser.visible = true;
+
+          this.menuHitDot.position.copy(hit.point);
+          this.menuHitDot.visible = true;
+          return true;
+        }
+        return false;
+      };
+
+      if (tryCoachRay(rightCtrl, this.rightLaser) || tryCoachRay(leftCtrl, this.leftLaser)) {
+        return { menuHit: false, coachHit: true };
+      }
+    } else {
+      this.calibrationCoach.setHoveredId(null);
+    }
+
+    return { menuHit: false, coachHit: false };
   }
 
   private updateArFloorElevation(xrFrame?: XRFrame): void {
@@ -1308,15 +1628,18 @@ export class XrSessionController {
     }
   }
 
-  private updateArReticleAndPreview(menuBlocking: boolean): void {
+  private updateArReticleAndPreview(uiBlocking: boolean): void {
     const rightCtrl = this.getControllerByHand('right');
     const isLocked = this.isCustomImageMode
       ? this.customImageLocked
       : this.calibrationState.locked;
-    if (menuBlocking || isLocked || !rightCtrl) {
+    if (uiBlocking || isLocked || !rightCtrl) {
       this.arReticle.visible = false;
       this.calibrationBaseline.visible = false;
       this.reticleHitPos = null;
+      if (this.calibrationPhase === 'two-point-b') {
+        this.calibrationCoach.setLiveDistanceMeters(null);
+      }
       return;
     }
 
@@ -1329,6 +1652,9 @@ export class XrSessionController {
       this.arReticle.visible = false;
       this.calibrationBaseline.visible = false;
       this.reticleHitPos = null;
+      if (this.calibrationPhase === 'two-point-b') {
+        this.calibrationCoach.setLiveDistanceMeters(null);
+      }
       return;
     }
 
@@ -1337,6 +1663,9 @@ export class XrSessionController {
       this.arReticle.visible = false;
       this.calibrationBaseline.visible = false;
       this.reticleHitPos = null;
+      if (this.calibrationPhase === 'two-point-b') {
+        this.calibrationCoach.setLiveDistanceMeters(null);
+      }
       return;
     }
 
@@ -1347,23 +1676,51 @@ export class XrSessionController {
     this.arReticle.position.set(this.tmpHitVec.x, this.detectedFloorY + 0.005, this.tmpHitVec.z);
     this.arReticle.visible = true;
 
-    // Color-code reticle: Amber for Point A / 1-Pt, Cyan for Point B
     const awaitingPointB =
       !this.isCustomImageMode &&
       this.calibrationState.mode === 'two-point' &&
       this.pendingWorldHitA !== null;
-    this.arReticleOuterMat.color.setHex(awaitingPointB ? 0x4cc9f0 : 0xe5a93c);
 
-    // Show right laser down to the floor reticle
+    const lmA = LANDMARKS_BY_ID[this.calibrationState.landmarkA] ?? LANDMARKS_BY_ID.fireplace_center;
+    const lmB = LANDMARKS_BY_ID[this.calibrationState.landmarkB] ?? LANDMARKS_BY_ID.walkout_door;
+
+    let reticleHex = 0xe5a93c;
+    if (awaitingPointB && this.pendingWorldHitA) {
+      const liveDistM = Math.hypot(
+        this.tmpHitVec.x - this.pendingWorldHitA.x,
+        this.tmpHitVec.z - this.pendingWorldHitA.z,
+      );
+      const expected = getLandmarkPairDistance(lmA.id, lmB.id);
+      const matches = Math.abs(liveDistM - expected.meters) <= DISTANCE_MATCH_TOLERANCE_M;
+      const liveFtIn = formatInchesAsFeetInches(liveDistM / INCH_TO_M);
+      this.calibrationCoach.setLiveDistanceMeters(liveDistM);
+
+      reticleHex = matches ? 0x3dd68c : 0x4cc9f0;
+      this.reticleLabel.setContent(
+        matches
+          ? `✓ ② CLICK FLOOR: ${lmB.shortLabel} · ${liveFtIn}`
+          : `② CLICK FLOOR: ${lmB.shortLabel} · ${liveFtIn}`,
+        matches ? '#3DD68C' : '#4CC9F0',
+        matches ? '#E7FFF3' : '#EAF9FF',
+      );
+    } else if (this.isCustomImageMode) {
+      this.reticleLabel.setContent('① CLICK FLOOR: ORIGIN CORNER', '#E5A93C', '#FFF8E8');
+    } else {
+      this.reticleLabel.setContent(`① CLICK FLOOR: ${lmA.shortLabel}`, '#E5A93C', '#FFF8E8');
+    }
+
+    this.arReticleOuterMat.color.setHex(reticleHex);
+    this.arReticleCrossMat.color.setHex(reticleHex);
+
+    // Show always-on-top right laser down to the floor reticle
+    this.setLaserAlwaysOnTop(this.rightLaser, true);
     this.rightLaser.position.copy(this.tmpPos);
     this.rightLaser.quaternion.copy(this.tmpQuat);
     this.rightLaser.scale.set(1, 1, Math.min(1, t / 4.5));
-    (this.rightLaser.material as THREE.LineBasicMaterial).color.setHex(
-      awaitingPointB ? 0x4cc9f0 : 0xe5a93c,
-    );
+    (this.rightLaser.material as THREE.LineBasicMaterial).color.setHex(reticleHex);
     this.rightLaser.visible = true;
 
-    // Live 2-Point alignment preview while aiming toward Landmark B!
+    // Live 2-Point alignment ghost preview while aiming toward Landmark B!
     if (awaitingPointB && this.pendingWorldHitA) {
       const basePos = this.calibrationBaseline.geometry.getAttribute(
         'position',
@@ -1371,14 +1728,15 @@ export class XrSessionController {
       basePos.setXYZ(0, this.pendingWorldHitA.x, this.detectedFloorY + 0.015, this.pendingWorldHitA.z);
       basePos.setXYZ(1, this.tmpHitVec.x, this.detectedFloorY + 0.015, this.tmpHitVec.z);
       basePos.needsUpdate = true;
+      (this.calibrationBaseline.material as THREE.LineBasicMaterial).color.setHex(reticleHex);
       this.calibrationBaseline.visible = true;
 
       if (this.pendingWorldHitA.distanceTo(this.tmpHitVec) > 0.25) {
-        const lmA = getLandmarkMeters(this.calibrationState.landmarkA);
-        const lmB = getLandmarkMeters(this.calibrationState.landmarkB);
+        const lmAMeters = getLandmarkMeters(this.calibrationState.landmarkA);
+        const lmBMeters = getLandmarkMeters(this.calibrationState.landmarkB);
         const previewPose = solveTwoPointCalibration(
-          lmA,
-          lmB,
+          lmAMeters,
+          lmBMeters,
           [this.pendingWorldHitA.x, this.detectedFloorY + AR_FLOOR_LIFT_M, this.pendingWorldHitA.z],
           [this.tmpHitVec.x, this.detectedFloorY + AR_FLOOR_LIFT_M, this.tmpHitVec.z],
           1.0,
@@ -1395,7 +1753,7 @@ export class XrSessionController {
     const rightGp = this.getGamepadByHand('right');
     const leftGp = this.getGamepadByHand('left');
 
-    // Left Stick Y -> Live AR Opacity (works even when anchor is locked!)
+    // Left Stick Y -> Live AR Opacity preference (works even when anchor is locked!)
     const [, rawLy] = readStickAxes(leftGp);
     const ly = applyDeadzone(rawLy);
     if (ly !== 0) {
@@ -1405,7 +1763,7 @@ export class XrSessionController {
       );
       if (Math.abs(nextOpacity - this.calibrationState.opacity) > 0.002) {
         this.calibrationState = { ...this.calibrationState, opacity: nextOpacity };
-        this.callbacks.onOpacityChange?.(nextOpacity);
+        this.syncEffectiveArOpacity();
         this.calibrationDirtyForSave = true;
         this.hudDirty = true;
         this.spatialMenu.setState({ opacity: nextOpacity });
@@ -1420,7 +1778,7 @@ export class XrSessionController {
       ? this.customImagePose
       : this.calibrationState.pose;
 
-    if (!isLocked && activePose && !this.pendingWorldHitA) {
+    if (!isLocked && activePose && !this.pendingWorldHitA && this.calibrationPhase !== 'two-point-a') {
       const [rawRx, rawRy] = readStickAxes(rightGp);
       const rx = applyDeadzone(rawRx);
       const ry = applyDeadzone(rawRy);
@@ -1696,12 +2054,19 @@ export class XrSessionController {
       }
     }
 
-    // Y button (Left secondary): Toggle Floating 3D Spatial Design Menu
+    // Y button (Left secondary): Toggle Floating 3D Spatial Design Menu (mutually exclusive w/ Calibration Coach)
     if (y && !this.prevBtn.y) {
       const opened = this.spatialMenu.toggle(this.tmpHeadPos, this.tmpHeadQuat);
-      this.statusHudMesh.visible = !opened;
       if (opened) {
+        this.calibrationCoach.hide();
+        this.statusHudMesh.visible = false;
         this.spatialMenu.setState(this.buildMenuState());
+      } else if (this.activeMode === 'ar' && this.calibrationPhase !== 'idle') {
+        this.calibrationCoach.setState(this.buildCoachState());
+        this.calibrationCoach.summon(this.tmpHeadPos, this.tmpHeadQuat);
+        this.statusHudMesh.visible = false;
+      } else {
+        this.statusHudMesh.visible = true;
       }
     }
 
@@ -1713,24 +2078,33 @@ export class XrSessionController {
     const ctrl = this.controllers[index];
     const hand = this.getHandedness(index);
 
-    // 1. Always check Spatial Menu first (works for both controllers & hand-tracking pinch!)
-    if (this.spatialMenu.isVisible()) {
-      ctrl.getWorldPosition(this.tmpPos);
-      ctrl.getWorldQuaternion(this.tmpQuat);
-      this.tmpDir.set(0, 0, -1).applyQuaternion(this.tmpQuat).normalize();
-      this.raycaster.set(this.tmpPos, this.tmpDir);
-      this.raycaster.far = 4.5;
+    ctrl.getWorldPosition(this.tmpPos);
+    ctrl.getWorldQuaternion(this.tmpQuat);
+    this.tmpDir.set(0, 0, -1).applyQuaternion(this.tmpQuat).normalize();
+    this.raycaster.set(this.tmpPos, this.tmpDir);
+    this.raycaster.far = 4.5;
 
+    // 1. Always check Spatial Menu first (blocks floor whenever visible)
+    if (this.spatialMenu.isVisible()) {
       const hit = this.spatialMenu.intersectRay(this.raycaster);
-      if (hit) {
-        if (hit.action) {
-          this.executeSpatialMenuAction(hit.action);
+      if (hit && hit.action) {
+        this.executeSpatialMenuAction(hit.action);
+      }
+      return;
+    }
+
+    // 2. Check Calibration Coach next (ONLY consumes trigger if laser actually hits the coach slate!)
+    if (this.calibrationCoach.isVisible()) {
+      const coachHit = this.calibrationCoach.intersectRay(this.raycaster);
+      if (coachHit) {
+        if (coachHit.action) {
+          this.executeCalibrationCoachAction(coachHit.action);
         }
         return;
       }
     }
 
-    // Only right controller/hand (or untagged primary controller) performs floor placement/teleport
+    // 3. Only right controller/hand (or untagged primary controller) performs floor placement/teleport
     if (hand === 'left') return;
 
     if (this.activeMode === 'ar') {
@@ -1772,10 +2146,13 @@ export class XrSessionController {
       this.calibrationBaseline.visible = false;
 
       this.customImagePose = pose;
+      this.calibrationPhase = 'one-point';
       applyCalibrationPoseToGroup(this.planAnchorGroup, pose);
       this.planAnchorGroup.visible = true;
+      this.syncEffectiveArOpacity();
       this.setFlash('Placed 2D Plan! R-Stick rotate/scale · A to lock');
       this.spatialMenu.setState(this.buildMenuState());
+      this.calibrationCoach.setState(this.buildCoachState());
       return;
     }
 
@@ -1788,27 +2165,33 @@ export class XrSessionController {
       this.calibrationBaseline.visible = false;
 
       this.calibrationState = { ...this.calibrationState, pose };
+      this.calibrationPhase = 'one-point';
       applyCalibrationPoseToGroup(this.planAnchorGroup, pose);
       this.planAnchorGroup.visible = true;
+      this.syncEffectiveArOpacity();
       saveCalibration(this.calibrationState);
       this.callbacks.onCalibrationChange?.(this.getCalibrationState());
 
       this.setFlash('Placed 1-Pt! R-Stick rotates · A to lock');
       this.spatialMenu.setState(this.buildMenuState());
+      this.calibrationCoach.setState(this.buildCoachState());
       return;
     }
 
     // 2-Point Physical Landmark Calibration (true 1.000 millimeter scale!)
-    const lmAObj = LANDMARKS_BY_ID[this.calibrationState.landmarkA];
-    const lmBObj = LANDMARKS_BY_ID[this.calibrationState.landmarkB];
+    const lmAObj = LANDMARKS_BY_ID[this.calibrationState.landmarkA] ?? LANDMARKS_BY_ID.fireplace_center;
+    const lmBObj = LANDMARKS_BY_ID[this.calibrationState.landmarkB] ?? LANDMARKS_BY_ID.walkout_door;
 
     if (!this.pendingWorldHitA) {
-      // Step 1: Pin Point A on the real floor
+      // Step 1 ('two-point-a' -> 'two-point-b'): Pin Point ① on the real floor + show 28% ghost preview
       this.pendingWorldHitA = new THREE.Vector3(hit[0], hit[1], hit[2]);
       this.pointAMarker.position.set(hit[0], this.detectedFloorY + 0.005, hit[2]);
+      this.pointALabel.setContent(`① ${lmAObj.shortLabel} PINNED`, '#3DD68C', '#E7FFF3');
       this.pointAMarker.visible = true;
 
-      // Immediately show live plan anchored at Point A so user sees orientation immediately
+      this.calibrationPhase = 'two-point-b';
+
+      // Show translucent ghost preview anchored at Point ① so user can visually verify alignment while aiming at ②
       const previewA = solveOnePointCalibration(
         lmAObj,
         hit,
@@ -1817,20 +2200,22 @@ export class XrSessionController {
       );
       applyCalibrationPoseToGroup(this.planAnchorGroup, previewA);
       this.planAnchorGroup.visible = true;
+      this.syncEffectiveArOpacity();
 
-      this.setFlash(`Point A locked! Now aim at ${lmBObj?.shortLabel ?? 'Landmark B'} & pull Trigger`);
+      this.setFlash(`Point ① locked! Turn to ${lmBObj.shortLabel} & pull Trigger`);
       this.hudDirty = true;
       this.spatialMenu.setState(this.buildMenuState());
+      this.calibrationCoach.setState(this.buildCoachState());
       return;
     }
 
-    // Step 2: Pin Point B & solve exact rigid transform (scale strictly 1.000!)
+    // Step 2 ('two-point-b' -> 'idle'): Pin Point ②, solve exact rigid transform (scale = 1.0), restore full opacity!
     const distAB = Math.hypot(
       hit[0] - this.pendingWorldHitA.x,
       hit[2] - this.pendingWorldHitA.z,
     );
     if (distAB < 0.35) {
-      this.setFlash('Point B too close to Point A — aim farther apart');
+      this.setFlash('Point ② too close to Point ① — aim farther apart');
       return;
     }
 
@@ -1845,6 +2230,8 @@ export class XrSessionController {
     this.pendingWorldHitA = null;
     this.pointAMarker.visible = false;
     this.calibrationBaseline.visible = false;
+    this.preCalibrationBackupPose = null;
+    this.calibrationPhase = 'idle';
 
     this.calibrationState = {
       ...this.calibrationState,
@@ -1853,6 +2240,8 @@ export class XrSessionController {
     };
     applyCalibrationPoseToGroup(this.planAnchorGroup, pose);
     this.planAnchorGroup.visible = true;
+    this.calibrationCoach.hide();
+    this.syncEffectiveArOpacity();
     saveCalibration(this.calibrationState);
     this.callbacks.onCalibrationChange?.(this.getCalibrationState());
 
@@ -1860,6 +2249,7 @@ export class XrSessionController {
     this.setFlash(`2-Pt Locked! Residual ${errCm} cm · Press Y to switch designs`);
     this.hudDirty = true;
     this.spatialMenu.setState(this.buildMenuState());
+    this.calibrationCoach.setState(this.buildCoachState());
   }
 
   private toggleAnchorLock(): void {
@@ -1869,12 +2259,20 @@ export class XrSessionController {
         return;
       }
       this.customImageLocked = !this.customImageLocked;
+      if (this.customImageLocked) {
+        this.calibrationPhase = 'idle';
+        applyCalibrationPoseToGroup(this.planAnchorGroup, this.customImagePose);
+        this.planAnchorGroup.visible = true;
+        this.calibrationCoach.hide();
+        this.syncEffectiveArOpacity();
+      }
       this.setFlash(
         this.customImageLocked
           ? 'Custom 2D plan LOCKED on floor'
           : 'Custom 2D plan unlocked — R-Stick rotate/scale',
       );
       this.spatialMenu.setState(this.buildMenuState());
+      this.calibrationCoach.setState(this.buildCoachState());
       return;
     }
 
@@ -1888,17 +2286,153 @@ export class XrSessionController {
     this.calibrationBaseline.visible = false;
 
     this.calibrationState = { ...this.calibrationState, locked: nextLocked };
+    if (nextLocked) {
+      this.calibrationPhase = 'idle';
+      this.preCalibrationBackupPose = null;
+      applyCalibrationPoseToGroup(this.planAnchorGroup, this.calibrationState.pose);
+      this.planAnchorGroup.visible = true;
+      this.calibrationCoach.hide();
+      this.syncEffectiveArOpacity();
+    }
     saveCalibration(this.calibrationState);
     this.callbacks.onCalibrationChange?.(this.getCalibrationState());
     this.setFlash(nextLocked ? 'Anchor LOCKED on floor' : 'Anchor unlocked — fine-tune or re-place');
     this.spatialMenu.setState(this.buildMenuState());
+    this.calibrationCoach.setState(this.buildCoachState());
+  }
+
+  private executeCalibrationCoachAction(action: CalibrationCoachAction): void {
+    switch (action.type) {
+      case 'select-pair': {
+        this.pendingWorldHitA = null;
+        this.pointAMarker.visible = false;
+        this.calibrationBaseline.visible = false;
+        this.calibrationState = {
+          ...this.calibrationState,
+          mode: 'two-point',
+          landmarkA: action.landmarkA,
+          landmarkB: action.landmarkB,
+          locked: false,
+        };
+        this.calibrationPhase = 'two-point-a';
+        this.planAnchorGroup.visible = false;
+        this.syncEffectiveArOpacity();
+        saveCalibration(this.calibrationState);
+        this.callbacks.onCalibrationChange?.(this.getCalibrationState());
+        const lmA = LANDMARKS_BY_ID[action.landmarkA];
+        this.setFlash(`Selected pair · Aim floor at ① ${lmA?.shortLabel ?? 'Anchor 1'}`);
+        break;
+      }
+      case 'redo-point-a': {
+        this.pendingWorldHitA = null;
+        this.pointAMarker.visible = false;
+        this.calibrationBaseline.visible = false;
+        this.calibrationPhase = 'two-point-a';
+        this.planAnchorGroup.visible = false;
+        this.syncEffectiveArOpacity();
+        const lmA = LANDMARKS_BY_ID[this.calibrationState.landmarkA];
+        this.setFlash(`Cleared ① · Aim floor at ${lmA?.shortLabel ?? 'Anchor 1'} & pull Trigger`);
+        break;
+      }
+      case 'toggle-cal-mode': {
+        if (this.isCustomImageMode) break;
+        this.pendingWorldHitA = null;
+        this.pointAMarker.visible = false;
+        this.calibrationBaseline.visible = false;
+        const nextMode = this.calibrationState.mode === 'two-point' ? 'one-point' : 'two-point';
+        this.calibrationState = {
+          ...this.calibrationState,
+          mode: nextMode,
+          locked: false,
+        };
+        this.calibrationPhase = nextMode === 'one-point' ? 'one-point' : 'two-point-a';
+        if (this.calibrationPhase === 'two-point-a') {
+          this.planAnchorGroup.visible = false;
+        }
+        this.syncEffectiveArOpacity();
+        saveCalibration(this.calibrationState);
+        this.callbacks.onCalibrationChange?.(this.getCalibrationState());
+        this.setFlash(
+          nextMode === 'one-point'
+            ? '1-Pt Quick Mode — click floor & rotate with Right Stick'
+            : '2-Pt Guided Mode — click ① then ② on real floor',
+        );
+        break;
+      }
+      case 'lock-one-point': {
+        if (this.isCustomImageMode) {
+          if (this.customImagePose) {
+            this.customImageLocked = true;
+            this.calibrationPhase = 'idle';
+            applyCalibrationPoseToGroup(this.planAnchorGroup, this.customImagePose);
+            this.planAnchorGroup.visible = true;
+            this.calibrationCoach.hide();
+            this.syncEffectiveArOpacity();
+            this.setFlash('Custom 2D plan LOCKED on floor');
+          }
+        } else if (this.calibrationState.pose) {
+          this.calibrationState = { ...this.calibrationState, locked: true };
+          this.calibrationPhase = 'idle';
+          this.preCalibrationBackupPose = null;
+          applyCalibrationPoseToGroup(this.planAnchorGroup, this.calibrationState.pose);
+          this.planAnchorGroup.visible = true;
+          this.calibrationCoach.hide();
+          this.syncEffectiveArOpacity();
+          saveCalibration(this.calibrationState);
+          this.callbacks.onCalibrationChange?.(this.getCalibrationState());
+          this.setFlash('Anchor LOCKED on floor · Press Y for Design Menu');
+        }
+        break;
+      }
+      case 'open-full-menu': {
+        this.calibrationCoach.hide();
+        this.spatialMenu.setState(this.buildMenuState());
+        this.spatialMenu.summonInFrontOf(this.tmpHeadPos, this.tmpHeadQuat);
+        this.statusHudMesh.visible = false;
+        break;
+      }
+      case 'close-coach': {
+        this.pendingWorldHitA = null;
+        this.pointAMarker.visible = false;
+        this.calibrationBaseline.visible = false;
+        if (!this.isCustomImageMode && this.preCalibrationBackupPose) {
+          this.calibrationState = {
+            ...this.calibrationState,
+            pose: { ...this.preCalibrationBackupPose },
+            locked: this.preCalibrationBackupLocked,
+          };
+          applyCalibrationPoseToGroup(this.planAnchorGroup, this.calibrationState.pose);
+          this.planAnchorGroup.visible = true;
+          saveCalibration(this.calibrationState);
+          this.callbacks.onCalibrationChange?.(this.getCalibrationState());
+        } else {
+          const existing = this.isCustomImageMode
+            ? this.customImagePose
+            : this.calibrationState.pose;
+          if (existing) {
+            applyCalibrationPoseToGroup(this.planAnchorGroup, existing);
+            this.planAnchorGroup.visible = true;
+          }
+        }
+        this.preCalibrationBackupPose = null;
+        this.calibrationPhase = 'idle';
+        this.calibrationCoach.hide();
+        this.syncEffectiveArOpacity();
+        this.setFlash('Alignment closed · Press Y for Design Menu');
+        break;
+      }
+    }
+
+    this.hudDirty = true;
+    this.spatialMenu.setState(this.buildMenuState());
+    this.calibrationCoach.setState(this.buildCoachState());
   }
 
   private executeSpatialMenuAction(action: SpatialMenuAction): void {
     switch (action.type) {
       case 'select-plan':
         this.callbacks.onSelectPlan?.(action.planId);
-        this.setFlash(`Switched plan`);
+        this.setFlash('Switched plan');
         break;
       case 'prev-plan':
         this.callbacks.onPrevPlan?.();
@@ -1943,11 +2477,21 @@ export class XrSessionController {
           Math.min(1.0, Math.round((this.calibrationState.opacity + action.delta) * 20) / 20),
         );
         this.setOpacity(nextOpacity);
-        this.callbacks.onOpacityChange?.(nextOpacity);
+        if (this.activeMode === 'ar') {
+          this.syncEffectiveArOpacity();
+        } else {
+          this.callbacks.onOpacityChange?.(nextOpacity);
+        }
         this.callbacks.onCalibrationChange?.(this.getCalibrationState());
         break;
       }
-      case 'start-two-point-calibration':
+      case 'start-two-point-calibration': {
+        if (!this.isCustomImageMode && this.calibrationPhase === 'idle') {
+          this.preCalibrationBackupPose = this.calibrationState.pose
+            ? { ...this.calibrationState.pose }
+            : null;
+          this.preCalibrationBackupLocked = this.calibrationState.locked;
+        }
         this.pendingWorldHitA = null;
         this.pointAMarker.visible = false;
         this.calibrationBaseline.visible = false;
@@ -1956,15 +2500,28 @@ export class XrSessionController {
           mode: 'two-point',
           locked: false,
         };
+        this.calibrationPhase = this.isCustomImageMode ? 'one-point' : 'two-point-a';
+        // Clear old opaque walls out of passthrough so real floor landmarks are 100% visible!
+        this.planAnchorGroup.visible = false;
+        this.syncEffectiveArOpacity();
         saveCalibration(this.calibrationState);
         this.callbacks.onCalibrationChange?.(this.getCalibrationState());
         this.spatialMenu.hide();
-        this.statusHudMesh.visible = true;
+        this.calibrationCoach.setState(this.buildCoachState());
+        this.calibrationCoach.summon(this.tmpHeadPos, this.tmpHeadQuat);
+        this.statusHudMesh.visible = false;
         this.setFlash(
-          `2-Pt Mode: Aim floor at ${LANDMARKS_BY_ID[this.calibrationState.landmarkA]?.shortLabel ?? 'Point A'} & pull Trigger`,
+          `2-Pt Guided: Aim floor at ① ${LANDMARKS_BY_ID[this.calibrationState.landmarkA]?.shortLabel ?? 'Anchor 1'} & pull Trigger`,
         );
         break;
-      case 'start-one-point-calibration':
+      }
+      case 'start-one-point-calibration': {
+        if (!this.isCustomImageMode && this.calibrationPhase === 'idle') {
+          this.preCalibrationBackupPose = this.calibrationState.pose
+            ? { ...this.calibrationState.pose }
+            : null;
+          this.preCalibrationBackupLocked = this.calibrationState.locked;
+        }
         this.pendingWorldHitA = null;
         this.pointAMarker.visible = false;
         this.calibrationBaseline.visible = false;
@@ -1973,12 +2530,17 @@ export class XrSessionController {
           mode: 'one-point',
           locked: false,
         };
+        this.calibrationPhase = 'one-point';
+        this.syncEffectiveArOpacity();
         saveCalibration(this.calibrationState);
         this.callbacks.onCalibrationChange?.(this.getCalibrationState());
         this.spatialMenu.hide();
-        this.statusHudMesh.visible = true;
-        this.setFlash('1-Pt Mode: Aim at floor landmark & pull Trigger');
+        this.calibrationCoach.setState(this.buildCoachState());
+        this.calibrationCoach.summon(this.tmpHeadPos, this.tmpHeadQuat);
+        this.statusHudMesh.visible = false;
+        this.setFlash('1-Pt Quick Mode: Aim at floor landmark & pull Trigger');
         break;
+      }
       case 'toggle-lock':
         this.toggleAnchorLock();
         break;
@@ -2000,7 +2562,13 @@ export class XrSessionController {
       }
       case 'close-menu':
         this.spatialMenu.hide();
-        this.statusHudMesh.visible = true;
+        if (this.activeMode === 'ar' && this.calibrationPhase !== 'idle') {
+          this.calibrationCoach.setState(this.buildCoachState());
+          this.calibrationCoach.summon(this.tmpHeadPos, this.tmpHeadQuat);
+          this.statusHudMesh.visible = false;
+        } else {
+          this.statusHudMesh.visible = true;
+        }
         break;
       case 'exit-xr':
         void this.exitXr();
@@ -2008,6 +2576,7 @@ export class XrSessionController {
     }
     this.hudDirty = true;
     this.spatialMenu.setState(this.buildMenuState());
+    this.calibrationCoach.setState(this.buildCoachState());
   }
 
   private syncDepthSensingMesh(): void {
@@ -2024,6 +2593,7 @@ export class XrSessionController {
     this.flashTimer = 4.2;
     this.hudDirty = true;
     this.spatialMenu.setState({ flashMessage: text });
+    this.calibrationCoach.setState({ flashMessage: text });
   }
 
   private formatViewStyleLabel(style: ViewStyleMode): string {
@@ -2050,24 +2620,48 @@ export class XrSessionController {
       return 'Point at real floor corner & pull Right Trigger to place 2D plan';
     }
 
-    const lmA = LANDMARKS_BY_ID[this.calibrationState.landmarkA]?.shortLabel ?? 'Point A';
-    const lmB = LANDMARKS_BY_ID[this.calibrationState.landmarkB]?.shortLabel ?? 'Point B';
+    const lmA = LANDMARKS_BY_ID[this.calibrationState.landmarkA]?.shortLabel ?? 'Anchor 1';
+    const lmB = LANDMARKS_BY_ID[this.calibrationState.landmarkB]?.shortLabel ?? 'Anchor 2';
 
     if (this.calibrationState.mode === 'two-point' && this.pendingWorldHitA) {
-      return `Step 2/2 · Point A (${lmA}) pinned → Aim at ${lmB} & pull Trigger`;
+      return `Step 2/2 · ① ${lmA} pinned → Aim at ② ${lmB} & pull Trigger`;
     }
-    if (this.calibrationState.pose) {
+    if (this.calibrationState.pose && this.calibrationPhase === 'idle') {
       const errCm = (this.calibrationState.pose.errorMeters * 100).toFixed(1);
       const lockStr = this.calibrationState.locked ? 'LOCKED' : 'LIVE';
       return `${lockStr} · Scale 1:1 · Error ${errCm} cm · ${lmA} → ${lmB}`;
     }
     if (this.calibrationState.mode === 'two-point') {
-      return `Step 1/2 · Aim floor reticle at ${lmA} & pull Right Trigger`;
+      return `Step 1/2 · Aim floor ring at ① ${lmA} & pull Right Trigger`;
     }
-    return `1-Pt Mode · Aim floor reticle at ${lmA} & pull Right Trigger`;
+    return `1-Pt Mode · Aim floor ring at ① ${lmA} & pull Right Trigger`;
+  }
+
+  private buildCoachState() {
+    const hasOnePointPlaced = this.isCustomImageMode
+      ? this.customImagePose !== null
+      : this.calibrationState.pose !== null && this.calibrationPhase === 'one-point';
+    let liveDist: number | null = null;
+    if (this.calibrationPhase === 'two-point-b' && this.pendingWorldHitA && this.reticleHitPos) {
+      liveDist = Math.hypot(
+        this.reticleHitPos.x - this.pendingWorldHitA.x,
+        this.reticleHitPos.z - this.pendingWorldHitA.z,
+      );
+    }
+    return {
+      phase: this.calibrationPhase,
+      landmarkA: this.calibrationState.landmarkA,
+      landmarkB: this.calibrationState.landmarkB,
+      isCustomImageMode: this.isCustomImageMode,
+      hasOnePointPlaced,
+      liveDistanceMeters: liveDist,
+      flashMessage: this.flashText,
+    };
   }
 
   private buildMenuState() {
+    const lmA = LANDMARKS_BY_ID[this.calibrationState.landmarkA];
+    const lmB = LANDMARKS_BY_ID[this.calibrationState.landmarkB];
     return {
       xrMode: (this.activeMode === 'vr' ? 'vr' : 'ar') as 'ar' | 'vr',
       plans: this.plans,
@@ -2086,6 +2680,8 @@ export class XrSessionController {
       hasCalibrationPose: this.isCustomImageMode
         ? this.customImagePose !== null
         : this.calibrationState.pose !== null,
+      landmarkAShort: lmA?.shortLabel,
+      landmarkBShort: lmB?.shortLabel,
       isCustomImageMode: this.isCustomImageMode,
       roomPresets: this.roomPresets,
       telemetry: this.lastTelemetry,
@@ -2094,7 +2690,7 @@ export class XrSessionController {
   }
 
   private updateStatusHud(): void {
-    const showPill = !this.spatialMenu.isVisible();
+    const showPill = !this.spatialMenu.isVisible() && !this.calibrationCoach.isVisible();
     this.statusHudMesh.visible = showPill;
     if (!showPill) return;
 
@@ -2126,7 +2722,7 @@ export class XrSessionController {
     ctx.clearRect(0, 0, W, H);
 
     drawPillRoundRect(ctx, 2, 2, W - 4, H - 4, 20);
-    ctx.fillStyle = 'rgba(10, 10, 9, 0.84)';
+    ctx.fillStyle = 'rgba(10, 10, 9, 0.86)';
     ctx.fill();
     ctx.lineWidth = 2;
     ctx.strokeStyle =
@@ -2195,9 +2791,15 @@ export class XrSessionController {
     }
 
     this.spatialMenu.dispose();
+    this.calibrationCoach.dispose();
+    this.pointALabel.dispose();
+    this.reticleLabel.dispose();
 
     const disposeObjectTree = (obj: THREE.Object3D): void => {
       obj.traverse((child) => {
+        if (child === this.pointALabel.mesh || child === this.reticleLabel.mesh) {
+          return;
+        }
         if ('geometry' in child && child.geometry instanceof THREE.BufferGeometry) {
           child.geometry.dispose();
         }

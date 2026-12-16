@@ -38,6 +38,8 @@ export interface SpatialMenuState {
   calibrationStepLabel: string;
   calibrationLocked: boolean;
   hasCalibrationPose: boolean;
+  landmarkAShort?: string;
+  landmarkBShort?: string;
   isCustomImageMode: boolean;
   roomPresets: readonly RoomTeleportPreset[];
   telemetry: WalkTelemetry | null;
@@ -195,30 +197,23 @@ export class XrSpatialMenu {
     this.texture.anisotropy = 8;
 
     // Subtle dark obsidian glass backing plate behind canvas for spatial depth
+    // Always-on-top: transparent queue + depthTest:false + ascending high renderOrder
+    // guarantees 100%-opaque walls can NEVER clip the floating slate.
     const backGeo = new THREE.PlaneGeometry(SLATE_WIDTH_M + 0.016, SLATE_HEIGHT_M + 0.016);
     const backMat = new THREE.MeshBasicMaterial({
       color: 0x060605,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.94,
       side: THREE.DoubleSide,
       toneMapped: false,
-      depthWrite: true,
+      depthTest: false,
+      depthWrite: false,
     });
     this.backplateMesh = new THREE.Mesh(backGeo, backMat);
     this.backplateMesh.position.z = -0.004;
-    this.backplateMesh.renderOrder = 20;
+    this.backplateMesh.renderOrder = 900;
+    this.backplateMesh.frustumCulled = false;
     this.root.add(this.backplateMesh);
-
-    // Architectural amber top hairline accent strip
-    const accentGeo = new THREE.PlaneGeometry(SLATE_WIDTH_M * 0.42, 0.004);
-    const accentMat = new THREE.MeshBasicMaterial({
-      color: 0xe5a93c,
-      toneMapped: false,
-    });
-    this.accentBarMesh = new THREE.Mesh(accentGeo, accentMat);
-    this.accentBarMesh.position.set(0, SLATE_HEIGHT_M * 0.5 + 0.009, -0.001);
-    this.accentBarMesh.renderOrder = 22;
-    this.root.add(this.accentBarMesh);
 
     // Primary interactive CanvasTexture slate
     const slateGeo = new THREE.PlaneGeometry(SLATE_WIDTH_M, SLATE_HEIGHT_M);
@@ -227,12 +222,30 @@ export class XrSpatialMenu {
       transparent: true,
       toneMapped: false,
       side: THREE.FrontSide,
-      depthWrite: true,
+      depthTest: false,
+      depthWrite: false,
     });
     this.slateMesh = new THREE.Mesh(slateGeo, slateMat);
     this.slateMesh.name = 'XrSpatialMenuSlate';
-    this.slateMesh.renderOrder = 21;
+    this.slateMesh.renderOrder = 901;
+    this.slateMesh.frustumCulled = false;
     this.root.add(this.slateMesh);
+
+    // Architectural amber top hairline accent strip (MUST be transparent:true to sort in transparent queue)
+    const accentGeo = new THREE.PlaneGeometry(SLATE_WIDTH_M * 0.42, 0.004);
+    const accentMat = new THREE.MeshBasicMaterial({
+      color: 0xe5a93c,
+      transparent: true,
+      opacity: 1.0,
+      toneMapped: false,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.accentBarMesh = new THREE.Mesh(accentGeo, accentMat);
+    this.accentBarMesh.position.set(0, SLATE_HEIGHT_M * 0.5 + 0.009, -0.001);
+    this.accentBarMesh.renderOrder = 902;
+    this.accentBarMesh.frustumCulled = false;
+    this.root.add(this.accentBarMesh);
 
     this.render();
   }
@@ -457,15 +470,15 @@ export class XrSpatialMenu {
     if (opts.subLabel) {
       ctx.font = `600 ${fontSize}px ${FONT_SANS}`;
       ctx.fillStyle = textColor;
-      ctx.fillText(opts.label, x + w * 0.5, y + h * 0.37);
+      ctx.fillText(truncateText(ctx, opts.label, w - 16), x + w * 0.5, y + h * 0.37);
 
       ctx.font = `500 13px ${FONT_MONO}`;
       ctx.fillStyle = active ? stroke : COLORS.textSecondary;
-      ctx.fillText(opts.subLabel, x + w * 0.5, y + h * 0.72);
+      ctx.fillText(truncateText(ctx, opts.subLabel, w - 16), x + w * 0.5, y + h * 0.72);
     } else {
       ctx.font = `600 ${fontSize}px ${FONT_SANS}`;
       ctx.fillStyle = textColor;
-      ctx.fillText(opts.label, x + w * 0.5, y + h * 0.51);
+      ctx.fillText(truncateText(ctx, opts.label, w - 16), x + w * 0.5, y + h * 0.51);
     }
   }
 
@@ -794,6 +807,10 @@ export class XrSpatialMenu {
       );
 
       // Row B: 2-Pt Calibrate | 1-Pt Place | Lock/Unlock Anchor | Reset Anchor
+      const twoPtSubLabel =
+        this.state.landmarkAShort && this.state.landmarkBShort
+          ? `① ${this.state.landmarkAShort} → ② ${this.state.landmarkBShort}`
+          : 'Guided visual map & 2-step setup';
       this.addButton(
         'cal-two-point',
         26,
@@ -803,7 +820,7 @@ export class XrSpatialMenu {
         { type: 'start-two-point-calibration' },
         {
           label: '2-Pt Calibrate',
-          subLabel: 'True 1:1 mm landmark lock',
+          subLabel: twoPtSubLabel,
           active: this.state.calibrationMode === 'two-point' && !this.state.calibrationLocked,
           accent: 'amber',
           fontSize: 18,

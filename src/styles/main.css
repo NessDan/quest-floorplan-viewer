@@ -1131,6 +1131,260 @@ kbd.keycap {
   color: var(--cyan);
 }
 
+/* Quick Pair Preset Pills (2×2 Grid inside Landmark Calibration) */
+.cal-presets-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.cal-presets-grid[hidden] {
+  display: none;
+}
+
+.cal-preset-pill {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: var(--hit-min);
+  padding: 6px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-secondary);
+  line-height: 1.15;
+  text-align: center;
+  min-width: 0;
+  transition: background-color var(--dur-fast) var(--ease-snap),
+    border-color var(--dur-fast) var(--ease-snap),
+    color var(--dur-fast) var(--ease-snap),
+    transform var(--dur-fast) var(--ease-snap);
+}
+
+.cal-preset-pill:hover {
+  background: var(--surface-3);
+  border-color: var(--border-hover);
+  color: var(--ink-primary);
+}
+
+.cal-preset-pill:active {
+  transform: scale(0.98);
+}
+
+.cal-preset-pill.is-active {
+  background: var(--amber-dim);
+  border-color: var(--amber-border);
+  color: var(--ink-primary);
+}
+
+.cal-preset-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.15;
+  color: inherit;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cal-preset-meta {
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.15;
+  color: var(--ink-muted);
+}
+
+.cal-preset-pill.is-active .cal-preset-meta {
+  color: var(--amber);
+}
+
+/* Interactive 2D Basement Landmark Mini-Map Card */
+.cal-map-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-void);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.cal-map-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.cal-pick-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cal-pick-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: var(--hit-min);
+  padding: 0 9px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast) var(--ease-snap),
+    border-color var(--dur-fast) var(--ease-snap),
+    color var(--dur-fast) var(--ease-snap);
+}
+
+.cal-pick-btn[hidden] {
+  display: none;
+}
+
+.cal-pick-btn:hover {
+  color: var(--ink-primary);
+  border-color: var(--border-hover);
+}
+
+.cal-pick-btn.is-active[data-slot='A'] {
+  background: var(--amber-dim);
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+
+.cal-pick-btn.is-active[data-slot='B'] {
+  background: var(--cyan-dim);
+  border-color: var(--cyan-border);
+  color: var(--cyan);
+}
+
+.cal-map-dist {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  padding-right: 4px;
+  white-space: nowrap;
+}
+
+.cal-map-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 186px;
+  background: var(--bg-void);
+}
+
+.cal-map-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+
+.cal-map-canvas.is-hover-dot {
+  cursor: pointer;
+}
+
+.cal-map-caption {
+  padding: 6px 9px;
+  background: var(--surface-1);
+  border-top: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Plain-English Step ① & Step ② Target Guidance Cards */
+.step-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.step-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.step-dot.is-amber {
+  background: var(--amber);
+}
+
+.step-dot.is-cyan {
+  background: var(--cyan);
+}
+
+.step-dist-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--cyan);
+  white-space: nowrap;
+  flex: none;
+}
+
+.landmark-spot-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-left-width: 2px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ink-secondary);
+}
+
+.landmark-spot-hint.is-amber {
+  border-left-color: var(--amber);
+}
+
+.landmark-spot-hint.is-cyan {
+  border-left-color: var(--cyan);
+}
+
+.landmark-spot-row {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr);
+  gap: 6px;
+  align-items: baseline;
+}
+
+.landmark-spot-k {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+.landmark-spot-hint.is-amber .landmark-spot-k {
+  color: var(--amber);
+}
+
+.landmark-spot-hint.is-cyan .landmark-spot-k {
+  color: var(--cyan);
+}
+
 /* Form Controls inside Drawer & Modal */
 .field-group {
   display: flex;

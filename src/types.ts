@@ -289,7 +289,19 @@ export interface CalibrationLandmark {
   shortLabel: string;
   xIn: number;
   yIn: number;
+  whereInRoom: string;
+  exactSpot: string;
   description: string;
+}
+
+export interface CalibrationPairPreset {
+  id: string;
+  label: string;
+  shortLabel: string;
+  badge: string;
+  landmarkA: LandmarkId;
+  landmarkB: LandmarkId;
+  summary: string;
 }
 
 export interface CalibrationPose {

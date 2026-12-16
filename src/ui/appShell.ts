@@ -1,4 +1,13 @@
-import { CRITIQUES_BY_ID, FEATURED_PLAN_IDS, LANDMARKS, classifyPlanGroup } from '../data';
+import {
+  CALIBRATION_PAIR_PRESETS,
+  CRITIQUES_BY_ID,
+  FEATURED_PLAN_IDS,
+  LANDMARKS,
+  LANDMARKS_BY_ID,
+  SHELL_DATA,
+  classifyPlanGroup,
+  getLandmarkPairDistance,
+} from '../data';
 import type {
   CustomImagePlanSpec,
   FlooringBreakdownSqFt,
@@ -187,6 +196,12 @@ export class AppShell {
   private pointerLocked = false;
   private minimapVisible = true;
   private calibrationState: SavedCalibrationState | null = null;
+  private calMapPickSlot: 'A' | 'B' = 'A';
+  private calMapHoverId: LandmarkId | null = null;
+  private calMapTransform: { scale: number; offsetX: number; offsetY: number } | null = null;
+  private calMapCssW = 300;
+  private calMapCssH = 186;
+  private calMapResizeObserver: ResizeObserver | null = null;
   private roomPresets: RoomTeleportPreset[] = [];
   private xrStatus: XrCapabilityStatus = {
     arSupported: false,
@@ -221,9 +236,19 @@ export class AppShell {
   private readonly setupPanelEl: HTMLElement;
   private readonly criticPanelEl: HTMLElement;
   private readonly calBadgeEl: HTMLElement;
+  private readonly calPresetsEl: HTMLElement;
+  private readonly calMapCanvas: HTMLCanvasElement;
+  private readonly calMapCtx: CanvasRenderingContext2D | null;
+  private readonly calMapCaptionEl: HTMLElement;
+  private readonly calMapDistEl: HTMLElement;
+  private readonly calPickABtn: HTMLButtonElement;
+  private readonly calPickBBtn: HTMLButtonElement;
   private readonly landmarkASelect: HTMLSelectElement;
   private readonly landmarkBSelect: HTMLSelectElement;
   private readonly landmarkBGroup: HTMLElement;
+  private readonly landmarkAHintEl: HTMLElement;
+  private readonly landmarkBHintEl: HTMLElement;
+  private readonly landmarkBDistEl: HTMLElement;
   private readonly calMetricsEl: HTMLElement;
   private readonly lockAnchorBtn: HTMLButtonElement;
   private readonly hideExtToggle: HTMLInputElement;
@@ -242,6 +267,25 @@ export class AppShell {
     const landmarkOptionsHtml = LANDMARKS.map(
       (lm) => `<option value="${escapeHtml(lm.id)}">${escapeHtml(lm.label)}</option>`,
     ).join('');
+
+    const presetPillsHtml = CALIBRATION_PAIR_PRESETS.map((preset) => {
+      const dist = getLandmarkPairDistance(preset.landmarkA, preset.landmarkB);
+      const starPrefix = preset.badge === 'Recommended' ? '★ ' : '';
+      return `
+        <button
+          type="button"
+          class="cal-preset-pill"
+          data-cal-preset="${escapeHtml(preset.id)}"
+          data-landmark-a="${escapeHtml(preset.landmarkA)}"
+          data-landmark-b="${escapeHtml(preset.landmarkB)}"
+          title="${escapeHtml(preset.summary)}"
+          aria-pressed="false"
+        >
+          <span class="cal-preset-title">${escapeHtml(preset.shortLabel)}</span>
+          <span class="cal-preset-meta mono">${starPrefix}${escapeHtml(dist.feetInches)}</span>
+        </button>
+      `;
+    }).join('');
 
     this.root.innerHTML = `
       <!-- Top Floating Command Bar -->
@@ -397,22 +441,61 @@ export class AppShell {
                 </button>
               </div>
 
+              <div class="cal-presets-grid" data-role="cal-presets" role="group" aria-label="Quick Landmark Pair Presets">
+                ${presetPillsHtml}
+              </div>
+
+              <div class="cal-map-card" aria-label="Interactive Basement Landmark Map">
+                <div class="cal-map-toolbar">
+                  <div class="cal-pick-group" role="group" aria-label="Map Dot Selection Target">
+                    <button type="button" class="cal-pick-btn is-active" data-cal-pick="A" data-slot="A" aria-pressed="true">
+                      <span class="step-dot is-amber" aria-hidden="true"></span>
+                      <span>Pick ①</span>
+                    </button>
+                    <button type="button" class="cal-pick-btn" data-cal-pick="B" data-slot="B" aria-pressed="false">
+                      <span class="step-dot is-cyan" aria-hidden="true"></span>
+                      <span>Pick ②</span>
+                    </button>
+                  </div>
+                  <span class="cal-map-dist mono" data-role="cal-map-dist">16'-4" apart</span>
+                </div>
+                <div class="cal-map-canvas-wrap">
+                  <canvas
+                    class="cal-map-canvas"
+                    data-role="cal-map-canvas"
+                    aria-label="Basement floorplan landmarks — tap any dot to assign Anchor 1 or Anchor 2"
+                  ></canvas>
+                </div>
+                <div class="cal-map-caption" data-role="cal-map-caption">
+                  Tap a dot on the map or choose a preset pair
+                </div>
+              </div>
+
               <div class="field-group">
                 <label class="field-label" for="landmark-a-select">
-                  <span>Landmark A (Origin Anchor)</span>
+                  <span class="step-label">
+                    <span class="step-dot is-amber" aria-hidden="true"></span>
+                    <span>① First Floor Click</span>
+                  </span>
                 </label>
                 <select id="landmark-a-select" class="select-input" data-role="landmark-a">
                   ${landmarkOptionsHtml}
                 </select>
+                <div class="landmark-spot-hint is-amber" data-role="landmark-a-hint"></div>
               </div>
 
               <div class="field-group" data-role="landmark-b-group">
                 <label class="field-label" for="landmark-b-select">
-                  <span>Landmark B (Rotation Lock)</span>
+                  <span class="step-label">
+                    <span class="step-dot is-cyan" aria-hidden="true"></span>
+                    <span>② Second Floor Click (Locks Direction)</span>
+                  </span>
+                  <span class="mono step-dist-badge" data-role="landmark-b-dist">16'-4" from ①</span>
                 </label>
                 <select id="landmark-b-select" class="select-input" data-role="landmark-b">
                   ${landmarkOptionsHtml}
                 </select>
+                <div class="landmark-spot-hint is-cyan" data-role="landmark-b-hint"></div>
               </div>
 
               <div class="cal-metrics" data-role="cal-metrics"></div>
@@ -549,9 +632,19 @@ export class AppShell {
     this.setupPanelEl = this.query('[data-panel="setup"]');
     this.criticPanelEl = this.query('[data-panel="critic"]');
     this.calBadgeEl = this.query('[data-role="cal-badge"]');
+    this.calPresetsEl = this.query('[data-role="cal-presets"]');
+    this.calMapCanvas = this.query<HTMLCanvasElement>('[data-role="cal-map-canvas"]');
+    this.calMapCtx = this.calMapCanvas.getContext('2d');
+    this.calMapCaptionEl = this.query('[data-role="cal-map-caption"]');
+    this.calMapDistEl = this.query('[data-role="cal-map-dist"]');
+    this.calPickABtn = this.query<HTMLButtonElement>('[data-cal-pick="A"]');
+    this.calPickBBtn = this.query<HTMLButtonElement>('[data-cal-pick="B"]');
     this.landmarkASelect = this.query('[data-role="landmark-a"]');
     this.landmarkBSelect = this.query('[data-role="landmark-b"]');
     this.landmarkBGroup = this.query('[data-role="landmark-b-group"]');
+    this.landmarkAHintEl = this.query('[data-role="landmark-a-hint"]');
+    this.landmarkBHintEl = this.query('[data-role="landmark-b-hint"]');
+    this.landmarkBDistEl = this.query('[data-role="landmark-b-dist"]');
     this.calMetricsEl = this.query('[data-role="cal-metrics"]');
     this.lockAnchorBtn = this.query('[data-action="toggle-lock"]');
     this.hideExtToggle = this.query('[data-role="hide-ext-toggle"]');
@@ -629,15 +722,89 @@ export class AppShell {
     this.root.querySelectorAll<HTMLButtonElement>('[data-cal-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.calMode as 'two-point' | 'one-point';
+        if (mode === 'one-point') {
+          this.setCalMapPickSlot('A');
+        }
         this.callbacks.onCalibrationChange({ mode });
       });
     });
+
+    // Quick Pair Preset Pills
+    this.calPresetsEl.querySelectorAll<HTMLButtonElement>('[data-cal-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const landmarkA = btn.dataset.landmarkA as LandmarkId | undefined;
+        const landmarkB = btn.dataset.landmarkB as LandmarkId | undefined;
+        if (landmarkA && landmarkB) {
+          this.callbacks.onCalibrationChange({
+            mode: 'two-point',
+            landmarkA,
+            landmarkB,
+          });
+        }
+      });
+    });
+
+    // Interactive Calibration Map Target Slot Toggle (Pick ① / Pick ②)
+    this.calPickABtn.addEventListener('click', () => this.setCalMapPickSlot('A'));
+    this.calPickBBtn.addEventListener('click', () => this.setCalMapPickSlot('B'));
+
+    // Interactive Calibration Mini-Map Pointer Interaction
+    this.calMapCanvas.addEventListener('pointermove', (ev) => {
+      const hit = this.findCalMapLandmarkAtClient(ev.clientX, ev.clientY);
+      if (hit !== this.calMapHoverId) {
+        this.calMapHoverId = hit;
+        this.calMapCanvas.classList.toggle('is-hover-dot', hit !== null);
+        this.updateCalMapCaption();
+        this.renderCalibrationMiniMap();
+      }
+    });
+
+    this.calMapCanvas.addEventListener('pointerleave', () => {
+      if (this.calMapHoverId !== null) {
+        this.calMapHoverId = null;
+        this.calMapCanvas.classList.remove('is-hover-dot');
+        this.updateCalMapCaption();
+        this.renderCalibrationMiniMap();
+      }
+    });
+
+    this.calMapCanvas.addEventListener('click', (ev) => {
+      const hitId = this.findCalMapLandmarkAtClient(ev.clientX, ev.clientY);
+      if (!hitId || !this.calibrationState) return;
+
+      const isTwoPoint = this.calibrationState.mode === 'two-point';
+      if (!isTwoPoint || this.calMapPickSlot === 'A') {
+        const patch: Partial<SavedCalibrationState> = { landmarkA: hitId };
+        if (isTwoPoint && hitId === this.calibrationState.landmarkB) {
+          patch.landmarkB = this.calibrationState.landmarkA;
+        }
+        this.callbacks.onCalibrationChange(patch);
+        if (isTwoPoint) {
+          this.setCalMapPickSlot('B');
+        }
+      } else {
+        const patch: Partial<SavedCalibrationState> = { landmarkB: hitId };
+        if (hitId === this.calibrationState.landmarkA) {
+          patch.landmarkA = this.calibrationState.landmarkB;
+        }
+        this.callbacks.onCalibrationChange(patch);
+        this.setCalMapPickSlot('A');
+      }
+    });
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.calMapResizeObserver = new ResizeObserver(() => {
+        this.syncCalibrationMapSize();
+        this.renderCalibrationMiniMap();
+      });
+      this.calMapResizeObserver.observe(this.calMapCanvas);
+    }
 
     this.landmarkASelect.addEventListener('change', () => {
       const nextA = this.landmarkASelect.value as LandmarkId;
       const patch: Partial<SavedCalibrationState> = { landmarkA: nextA };
       if (this.calibrationState && nextA === this.calibrationState.landmarkB) {
-        patch.landmarkB = nextA === 'fireplace_center' ? 'stairs_nw' : 'fireplace_center';
+        patch.landmarkB = nextA === 'fireplace_center' ? 'walkout_door' : 'fireplace_center';
       }
       this.callbacks.onCalibrationChange(patch);
     });
@@ -646,7 +813,7 @@ export class AppShell {
       const nextB = this.landmarkBSelect.value as LandmarkId;
       const patch: Partial<SavedCalibrationState> = { landmarkB: nextB };
       if (this.calibrationState && nextB === this.calibrationState.landmarkA) {
-        patch.landmarkA = nextB === 'stairs_nw' ? 'fireplace_center' : 'stairs_nw';
+        patch.landmarkA = nextB === 'walkout_door' ? 'fireplace_center' : 'walkout_door';
       }
       this.callbacks.onCalibrationChange(patch);
     });
@@ -780,6 +947,12 @@ export class AppShell {
     this.drawerToggleBtn.classList.toggle('is-active', open);
     this.drawerToggleBtn.setAttribute('aria-expanded', String(open));
     this.query('#control-drawer').setAttribute('aria-hidden', String(!open));
+    if (open && this.drawerTab === 'setup') {
+      requestAnimationFrame(() => {
+        this.syncCalibrationMapSize();
+        this.renderCalibrationMiniMap();
+      });
+    }
   }
 
   public setDrawerTab(tab: 'setup' | 'critic'): void {
@@ -791,6 +964,12 @@ export class AppShell {
     });
     this.setupPanelEl.hidden = tab !== 'setup';
     this.criticPanelEl.hidden = tab !== 'critic';
+    if (tab === 'setup') {
+      requestAnimationFrame(() => {
+        this.syncCalibrationMapSize();
+        this.renderCalibrationMiniMap();
+      });
+    }
   }
 
   public setFocusMode(enabled: boolean): void {
@@ -853,7 +1032,56 @@ export class AppShell {
 
     this.landmarkASelect.value = state.landmarkA;
     this.landmarkBSelect.value = state.landmarkB;
-    this.landmarkBGroup.hidden = state.mode === 'one-point';
+    const isOnePoint = state.mode === 'one-point';
+    this.landmarkBGroup.hidden = isOnePoint;
+    this.calPresetsEl.hidden = isOnePoint;
+    this.calPickBBtn.hidden = isOnePoint;
+    if (isOnePoint && this.calMapPickSlot !== 'A') {
+      this.setCalMapPickSlot('A');
+    }
+
+    // Highlight active Quick Pair preset card
+    this.calPresetsEl.querySelectorAll<HTMLButtonElement>('[data-cal-preset]').forEach((btn) => {
+      const active =
+        !isOnePoint &&
+        btn.dataset.landmarkA === state.landmarkA &&
+        btn.dataset.landmarkB === state.landmarkB;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+
+    // Update plain-English Step ① & Step ② guidance cards + pair distance badges
+    const lmA = LANDMARKS_BY_ID[state.landmarkA] ?? LANDMARKS[0];
+    const lmB = LANDMARKS_BY_ID[state.landmarkB] ?? LANDMARKS[1];
+    const pairDist = getLandmarkPairDistance(state.landmarkA, state.landmarkB);
+    this.landmarkBDistEl.textContent = `${pairDist.feetInches} from ①`;
+    this.calMapDistEl.textContent = isOnePoint ? '1-Point Anchor' : `${pairDist.feetInches} apart`;
+
+    this.landmarkAHintEl.innerHTML = `
+      <div class="landmark-spot-row">
+        <span class="landmark-spot-k">Where</span>
+        <span>${escapeHtml(lmA.whereInRoom)}</span>
+      </div>
+      <div class="landmark-spot-row">
+        <span class="landmark-spot-k">Floor spot</span>
+        <span>${escapeHtml(lmA.exactSpot)}</span>
+      </div>
+    `;
+
+    this.landmarkBHintEl.innerHTML = `
+      <div class="landmark-spot-row">
+        <span class="landmark-spot-k">Where</span>
+        <span>${escapeHtml(lmB.whereInRoom)}</span>
+      </div>
+      <div class="landmark-spot-row">
+        <span class="landmark-spot-k">Floor spot</span>
+        <span>${escapeHtml(lmB.exactSpot)}</span>
+      </div>
+    `;
+
+    this.updateCalMapCaption();
+    this.syncCalibrationMapSize();
+    this.renderCalibrationMiniMap();
 
     this.hideExtToggle.checked = state.hideExteriorWallsInAr;
     this.depthToggle.checked = state.depthOcclusion;
@@ -1308,7 +1536,367 @@ export class AppShell {
     return this.minimapVisible;
   }
 
+  private setCalMapPickSlot(slot: 'A' | 'B'): void {
+    this.calMapPickSlot = slot;
+    this.calPickABtn.classList.toggle('is-active', slot === 'A');
+    this.calPickABtn.setAttribute('aria-pressed', String(slot === 'A'));
+    this.calPickBBtn.classList.toggle('is-active', slot === 'B');
+    this.calPickBBtn.setAttribute('aria-pressed', String(slot === 'B'));
+    this.updateCalMapCaption();
+  }
+
+  private updateCalMapCaption(): void {
+    if (this.calMapHoverId) {
+      const lm = LANDMARKS_BY_ID[this.calMapHoverId];
+      if (lm) {
+        const slotLabel =
+          this.calibrationState?.mode === 'one-point' || this.calMapPickSlot === 'A' ? '①' : '②';
+        this.calMapCaptionEl.textContent = `Tap to set ${slotLabel}: ${lm.shortLabel}`;
+        return;
+      }
+    }
+    this.calMapCaptionEl.textContent = 'Tap a dot on the map or choose a preset pair';
+  }
+
+  private syncCalibrationMapSize(): void {
+    if (!this.calMapCtx) return;
+    const rect = this.calMapCanvas.getBoundingClientRect();
+    const cssW = Math.max(200, Math.round(rect.width || 298));
+    const cssH = Math.max(150, Math.round(rect.height || 186));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.calMapCssW = cssW;
+    this.calMapCssH = cssH;
+    const pxW = Math.round(cssW * dpr);
+    const pxH = Math.round(cssH * dpr);
+    if (this.calMapCanvas.width !== pxW || this.calMapCanvas.height !== pxH) {
+      this.calMapCanvas.width = pxW;
+      this.calMapCanvas.height = pxH;
+    }
+    this.calMapCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  private computeCalMapTransform(): { scale: number; offsetX: number; offsetY: number } {
+    const padX = 24;
+    const padY = 18;
+    const availW = Math.max(40, this.calMapCssW - padX * 2);
+    const availH = Math.max(40, this.calMapCssH - padY * 2);
+    const boundsW = SHELL_DATA.bounds.width || 667.82;
+    const boundsH = SHELL_DATA.bounds.height || 661.82;
+    const scale = Math.min(availW / boundsW, availH / boundsH);
+    const offsetX = (this.calMapCssW - boundsW * scale) * 0.5;
+    const offsetY = (this.calMapCssH - boundsH * scale) * 0.5;
+    return { scale, offsetX, offsetY };
+  }
+
+  private findCalMapLandmarkAtClient(clientX: number, clientY: number): LandmarkId | null {
+    const tr = this.calMapTransform ?? this.computeCalMapTransform();
+    const rect = this.calMapCanvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+
+    let bestId: LandmarkId | null = null;
+    let bestDist = 24;
+    for (const lm of LANDMARKS) {
+      const lx = tr.offsetX + lm.xIn * tr.scale;
+      const ly = tr.offsetY + lm.yIn * tr.scale;
+      const dist = Math.hypot(px - lx, py - ly);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        bestId = lm.id;
+      }
+    }
+    return bestId;
+  }
+
+  private renderCalibrationMiniMap(): void {
+    const ctx = this.calMapCtx;
+    if (!ctx) return;
+
+    const w = this.calMapCssW;
+    const h = this.calMapCssH;
+    const tr = this.computeCalMapTransform();
+    this.calMapTransform = tr;
+
+    const toX = (xIn: number) => tr.offsetX + xIn * tr.scale;
+    const toY = (yIn: number) => tr.offsetY + yIn * tr.scale;
+
+    // 1. Warm Obsidian backdrop + faint architectural datum grid
+    ctx.fillStyle = '#0A0A09';
+    ctx.fillRect(0, 0, w, h);
+
+    const gridStep = 120 * tr.scale;
+    if (gridStep >= 10) {
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.035)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let x = tr.offsetX % gridStep; x < w; x += gridStep) {
+        const rx = Math.round(x) + 0.5;
+        ctx.moveTo(rx, 0);
+        ctx.lineTo(rx, h);
+      }
+      for (let y = tr.offsetY % gridStep; y < h; y += gridStep) {
+        const ry = Math.round(y) + 0.5;
+        ctx.moveTo(0, ry);
+        ctx.lineTo(w, ry);
+      }
+      ctx.stroke();
+    }
+
+    // 2. Shell interior subtle fill + Perimeter Walls
+    if (SHELL_DATA.perimeterWalls.length > 0) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
+      ctx.beginPath();
+      const first = SHELL_DATA.perimeterWalls[0];
+      ctx.moveTo(toX(first.x1), toY(first.y1));
+      for (const pw of SHELL_DATA.perimeterWalls) {
+        ctx.lineTo(toX(pw.x2), toY(pw.y2));
+      }
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(243, 242, 238, 0.6)';
+      ctx.lineWidth = 1.65;
+      ctx.lineCap = 'square';
+      ctx.beginPath();
+      for (const pw of SHELL_DATA.perimeterWalls) {
+        ctx.moveTo(toX(pw.x1), toY(pw.y1));
+        ctx.lineTo(toX(pw.x2), toY(pw.y2));
+      }
+      ctx.stroke();
+    }
+
+    // 3. Central Stairs treads + label
+    const st = SHELL_DATA.stairs;
+    if (st) {
+      const sx = toX(st.x);
+      const sy = toY(st.y);
+      const sw = st.width * tr.scale;
+      const sh = st.height * tr.scale;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.07)';
+      ctx.fillRect(sx, sy, sw, sh);
+      ctx.strokeStyle = 'rgba(243, 242, 238, 0.42)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(sx, sy, sw, sh);
+
+      ctx.beginPath();
+      for (let i = 1; i < 8; i += 1) {
+        const ty = sy + (sh * i) / 8;
+        ctx.moveTo(sx, ty);
+        ctx.lineTo(sx + sw, ty);
+      }
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(243, 242, 238, 0.65)';
+      ctx.font = '600 8.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Stairs', sx + sw + 4, sy + sh * 0.5);
+    }
+
+    // 4. Furnace box + label
+    const furnace = SHELL_DATA.mep?.furnace;
+    if (furnace) {
+      const fw = (furnace.width ?? 36) * tr.scale;
+      const fd = (furnace.depth ?? 28) * tr.scale;
+      const fx = toX(furnace.x) - fw * 0.5;
+      const fy = toY(furnace.y) - fd * 0.5;
+      ctx.fillStyle = 'rgba(168, 166, 158, 0.22)';
+      ctx.strokeStyle = 'rgba(168, 166, 158, 0.65)';
+      ctx.lineWidth = 1;
+      ctx.fillRect(fx, fy, fw, fd);
+      ctx.strokeRect(fx, fy, fw, fd);
+
+      ctx.fillStyle = 'rgba(243, 242, 238, 0.58)';
+      ctx.font = '500 8.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Furnace', fx + fw + 4, fy + fd * 0.5);
+    }
+
+    // 5. Fireplace stone hearth + label (respecting rotationDeg)
+    const fp = SHELL_DATA.fireplace;
+    if (fp) {
+      const fcx = toX(fp.x);
+      const fcy = toY(fp.y);
+      const rad = ((fp.rotationDeg ?? 0) * Math.PI) / 180;
+      const fw = fp.width * tr.scale;
+      const fd = fp.depth * tr.scale;
+      ctx.save();
+      ctx.translate(fcx, fcy);
+      ctx.rotate(rad);
+      ctx.fillStyle = 'rgba(229, 169, 60, 0.32)';
+      ctx.strokeStyle = 'rgba(229, 169, 60, 0.85)';
+      ctx.lineWidth = 1.25;
+      ctx.fillRect(-fw * 0.5, -fd * 0.5, fw, fd);
+      ctx.strokeRect(-fw * 0.5, -fd * 0.5, fw, fd);
+      ctx.restore();
+
+      ctx.fillStyle = 'rgba(229, 169, 60, 0.88)';
+      ctx.font = '600 8px "JetBrains Mono", monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Fireplace', fcx - 12, fcy);
+    }
+
+    // 6. Sliding Glass Door & South Windows
+    let slidingDoorPt: { x: number; y: number } | null = null;
+    for (const eo of SHELL_DATA.exteriorOpenings) {
+      const rad = (eo.rotationDeg * Math.PI) / 180;
+      const half = eo.width * 0.5;
+      const dx = Math.cos(rad) * half;
+      const dy = Math.sin(rad) * half;
+      const isDoor = eo.id === 'ext_sliding_door' || eo.kind === 'sliding_door';
+      ctx.strokeStyle = isDoor ? '#4CC9F0' : 'rgba(76, 201, 240, 0.78)';
+      ctx.lineWidth = isDoor ? 3.2 : 2.2;
+      ctx.lineCap = 'butt';
+      ctx.beginPath();
+      ctx.moveTo(toX(eo.x - dx), toY(eo.y - dy));
+      ctx.lineTo(toX(eo.x + dx), toY(eo.y + dy));
+      ctx.stroke();
+
+      if (isDoor) {
+        slidingDoorPt = { x: toX(eo.x), y: toY(eo.y) };
+      }
+    }
+
+    if (slidingDoorPt) {
+      ctx.fillStyle = 'rgba(76, 201, 240, 0.9)';
+      ctx.font = '600 8px "JetBrains Mono", monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Sliding', slidingDoorPt.x - 11, slidingDoorPt.y - 4.5);
+      ctx.fillText('Door', slidingDoorPt.x - 11, slidingDoorPt.y + 4.5);
+    }
+
+    // South window wall label
+    ctx.fillStyle = 'rgba(76, 201, 240, 0.72)';
+    ctx.font = '500 8.5px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText('Windows', toX(310), Math.min(h - 11, toY(658.86) + 4));
+
+    const state = this.calibrationState;
+    const isTwoPoint = state?.mode !== 'one-point';
+    const lmA = state ? LANDMARKS_BY_ID[state.landmarkA] : LANDMARKS[0];
+    const lmB = state && isTwoPoint ? LANDMARKS_BY_ID[state.landmarkB] : null;
+
+    // 7. Dashed calibration vector + distance pill between ① and ②
+    if (lmA && lmB) {
+      const ax = toX(lmA.xIn);
+      const ay = toY(lmA.yIn);
+      const bx = toX(lmB.xIn);
+      const by = toY(lmB.yIn);
+
+      ctx.save();
+      const grad = ctx.createLinearGradient(ax, ay, bx, by);
+      grad.addColorStop(0, '#E5A93C');
+      grad.addColorStop(1, '#4CC9F0');
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 1.75;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
+      ctx.stroke();
+      ctx.restore();
+
+      // Distance pill offset perpendicular toward basement center so it never touches ① or ②
+      const distText = `${getLandmarkPairDistance(lmA.id, lmB.id).feetInches} apart`;
+      ctx.font = '600 8.5px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(distText).width;
+      const pw = tw + 10;
+      const ph = 15;
+      const rawMidX = (ax + bx) * 0.5;
+      const rawMidY = (ay + by) * 0.5;
+      const vx = bx - ax;
+      const vy = by - ay;
+      const vLen = Math.hypot(vx, vy) || 1;
+      let nx = -vy / vLen;
+      let ny = vx / vLen;
+      const centerX = toX(330);
+      const centerY = toY(360);
+      if (nx * (centerX - rawMidX) + ny * (centerY - rawMidY) < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+      const pushDist = Math.abs(nx) > Math.abs(ny) ? pw * 0.5 + 10 : 18;
+      const midX = Math.max(pw * 0.5 + 4, Math.min(w - pw * 0.5 - 4, rawMidX + nx * pushDist));
+      const midY = Math.max(ph * 0.5 + 4, Math.min(h - ph * 0.5 - 4, rawMidY + ny * pushDist));
+
+      ctx.fillStyle = 'rgba(10, 10, 9, 0.94)';
+      ctx.strokeStyle = 'rgba(76, 201, 240, 0.48)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(midX - pw * 0.5, midY - ph * 0.5, pw, ph, 3);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#F3F2EE';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(distText, midX, midY + 0.5);
+    }
+
+    // 8. All 8 Landmarks (unselected dots first, then ① and ② badges on top)
+    for (const lm of LANDMARKS) {
+      if (lm.id === lmA?.id || lm.id === lmB?.id) continue;
+      const lx = toX(lm.xIn);
+      const ly = toY(lm.yIn);
+      const hovered = lm.id === this.calMapHoverId;
+
+      if (hovered) {
+        ctx.fillStyle = 'rgba(229, 169, 60, 0.24)';
+        ctx.beginPath();
+        ctx.arc(lx, ly, 8.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = '#0A0A09';
+      ctx.beginPath();
+      ctx.arc(lx, ly, hovered ? 5.2 : 4.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = hovered ? '#F3F2EE' : 'rgba(243, 242, 238, 0.58)';
+      ctx.beginPath();
+      ctx.arc(lx, ly, hovered ? 3.8 : 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const drawAnchorBadge = (x: number, y: number, num: '1' | '2', color: string, glow: string) => {
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(x, y, 12, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#0A0A09';
+      ctx.beginPath();
+      ctx.arc(x, y, 9.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(x, y, 8.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#0A0A09';
+      ctx.font = '700 10px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(num, x, y + 0.5);
+    };
+
+    if (lmB) {
+      drawAnchorBadge(toX(lmB.xIn), toY(lmB.yIn), '2', '#4CC9F0', 'rgba(76, 201, 240, 0.25)');
+    }
+    if (lmA) {
+      drawAnchorBadge(toX(lmA.xIn), toY(lmA.yIn), '1', '#E5A93C', 'rgba(229, 169, 60, 0.28)');
+    }
+  }
+
   public dispose(): void {
+    this.calMapResizeObserver?.disconnect();
+    this.calMapResizeObserver = null;
     if (this.toastTimer !== null) {
       window.clearTimeout(this.toastTimer);
     }

@@ -27,6 +27,15 @@ export {
 } from './xrSpatialMenu';
 
 export {
+  XrCalibrationCoach,
+  type CalibrationCoachAction,
+  type CalibrationCoachHit,
+  type CalibrationCoachState,
+  type CalibrationPhase,
+  type CoachDebugRegion,
+} from './xrCalibrationCoach';
+
+export {
   XrSessionController,
   type XrPlanContext,
   type XrSessionCallbacks,
